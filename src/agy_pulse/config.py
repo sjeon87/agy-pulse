@@ -1,0 +1,361 @@
+"""TOML configuration loader and defaults for agy-pulse."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import hashlib
+import os
+from pathlib import Path
+import tempfile
+import tomllib
+from typing import Any
+
+
+def default_home_dir() -> Path:
+    raw = os.environ.get("AGY_PULSE_HOME")
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return (Path.home() / ".agy-pulse").resolve()
+
+
+@dataclass
+class AgyPipeConfig:
+    binary: str = "agy"
+    main_model: str = "gemini-4-hydrogen-medium"
+    triage_model: str = "gemini-4-hydrogen-low"
+    triage_enabled: bool = True
+    mode: str = "auto"  # accept-edits | auto | plan
+    sandbox: bool = False  # False by default so agy skills (himalaya, calendar) can reach network; PreToolUse gates safety
+    use_shared_server: bool = False  # True -> pass --server; False -> pass --no-server for isolated stability
+    turn_timeout_seconds: float = 600.0
+    triage_timeout_seconds: float = 60.0
+    rollover_input_tokens: int = 120_000
+    rollover_max_turns: int = 60
+    triage_max_turns: int = 30
+    extra_dirs: list[str] = field(default_factory=list)
+    extra_args: list[str] = field(default_factory=list)
+
+
+@dataclass
+class PolicyConfig:
+    mode: str = "hybrid"  # hybrid | strict | autonomous
+    approval_timeout_seconds: float = 240.0
+    hook_timeout_seconds: int = 300
+    allow_read_commands: list[str] = field(
+        default_factory=lambda: [
+            r"^himalaya\s+(account\s+list|folder\s+list|envelope\s+(list|get)|message\s+read)\b",
+            r"^agy-pulse\s+(status|schedule\s+list)\b",
+            r"^git\s+(status|diff|log|branch|show)\b",
+            r"^(ls|pwd|date|whoami|wc|head|tail|stat)\b",
+        ]
+    )
+    allow_trusted_commands: list[str] = field(
+        default_factory=lambda: [
+            r"^agy-pulse\s+schedule\s+(add|list|pause|resume|delete)\b",
+        ]
+    )
+    allow_read_mcp_tools: list[str] = field(default_factory=list)
+    deny_path_patterns: list[str] = field(default_factory=list)
+
+
+@dataclass
+class RouterConfig:
+    timezone: str = "Asia/Seoul"
+    batch_window_seconds: float = 3.0
+    dedupe_ttl_seconds: float = 300.0
+    cooldown_seconds: float = 30.0
+    quiet_hours_start: str = "23:00"  # HH:MM, empty to disable
+    quiet_hours_end: str = "07:30"
+    quiet_hours_enabled: bool = False
+    send_typing_action: bool = True
+
+
+@dataclass
+class TelegramConfig:
+    enabled: bool = True
+    token_env: str = "TELEGRAM_BOT_TOKEN"
+    chat_id: str = ""
+    allowed_users: list[str] = field(default_factory=list)
+    poll_timeout_seconds: int = 30
+    max_attachment_mb: int = 20
+
+    def bot_token(self) -> str:
+        return os.environ.get(self.token_env, "").strip()
+
+
+@dataclass
+class EmailSensorConfig:
+    enabled: bool = False
+    host: str = ""
+    port: int = 993
+    username: str = ""
+    password_env: str = "PULSE_EMAIL_PASSWORD"
+    folder: str = "INBOX"
+    use_idle: bool = True
+    poll_interval_seconds: float = 60.0
+    idle_refresh_seconds: float = 900.0
+    vip_senders: list[str] = field(default_factory=list)
+    ignore_senders: list[str] = field(default_factory=lambda: ["*noreply*", "*no-reply*", "*mailer-daemon*"])
+    max_body_chars: int = 2500
+
+    def password(self) -> str:
+        return os.environ.get(self.password_env, "").strip()
+
+
+@dataclass
+class CalendarSourceConfig:
+    name: str
+    kind: str = "caldav"  # caldav | ics_url | ics_file
+    url: str = ""
+    path: str = ""
+    username: str = ""
+    password_env: str = "PULSE_CALDAV_PASSWORD"
+
+    def password(self) -> str:
+        return os.environ.get(self.password_env, "").strip()
+
+
+@dataclass
+class CalendarSensorConfig:
+    enabled: bool = False
+    poll_interval_seconds: float = 180.0
+    lookahead_hours: int = 24
+    remind_minutes: list[int] = field(default_factory=lambda: [60, 15])
+    notify_changes: bool = True
+    sources: list[CalendarSourceConfig] = field(default_factory=list)
+
+
+@dataclass
+class WebhookRouteConfig:
+    name: str
+    secret_env: str = ""
+    signature_header: str = "X-Hub-Signature-256"
+    token_header: str = "Authorization"
+    trust: str = "untrusted"  # trusted | untrusted
+    bypass_triage: bool = False
+    priority: str = "normal"  # low | normal | high | critical
+
+    def secret(self) -> str:
+        if not self.secret_env:
+            return ""
+        return os.environ.get(self.secret_env, "").strip()
+
+
+@dataclass
+class WebhookSensorConfig:
+    enabled: bool = False
+    host: str = "127.0.0.1"
+    port: int = 8765
+    max_body_bytes: int = 262_144  # 256 KB
+    default_secret_env: str = "PULSE_WEBHOOK_SECRET"
+    require_auth: bool = True
+    routes: dict[str, WebhookRouteConfig] = field(default_factory=dict)
+
+    def default_secret(self) -> str:
+        return os.environ.get(self.default_secret_env, "").strip()
+
+
+@dataclass
+class ScheduleSensorConfig:
+    enabled: bool = True
+    poll_interval_seconds: float = 5.0
+
+
+@dataclass
+class PulseConfig:
+    home_dir: Path = field(default_factory=default_home_dir)
+    workspace_dir: Path | None = None
+    agy: AgyPipeConfig = field(default_factory=AgyPipeConfig)
+    policy: PolicyConfig = field(default_factory=PolicyConfig)
+    router: RouterConfig = field(default_factory=RouterConfig)
+    telegram: TelegramConfig = field(default_factory=TelegramConfig)
+    email: EmailSensorConfig = field(default_factory=EmailSensorConfig)
+    calendar: CalendarSensorConfig = field(default_factory=CalendarSensorConfig)
+    webhook: WebhookSensorConfig = field(default_factory=WebhookSensorConfig)
+    schedule: ScheduleSensorConfig = field(default_factory=ScheduleSensorConfig)
+
+    @property
+    def resolved_workspace(self) -> Path:
+        if self.workspace_dir is not None:
+            return self.workspace_dir.expanduser().resolve()
+        return (self.home_dir / "workspace").resolve()
+
+    @property
+    def db_path(self) -> Path:
+        return (self.home_dir / "pulse.db").resolve()
+
+    @property
+    def socket_path(self) -> Path:
+        preferred = (self.home_dir / "run" / "hook.sock").resolve()
+        # macOS AF_UNIX sun_path max is 104 bytes; fall back to a short user-scoped socket path when needed.
+        if len(str(preferred).encode("utf-8")) <= 96:
+            return preferred
+        digest = hashlib.sha256(str(self.home_dir).encode("utf-8")).hexdigest()[:10]
+        uid = os.getuid() if hasattr(os, "getuid") else 0
+        return Path(tempfile.gettempdir()) / f"agyp-{uid}-{digest}.sock"
+
+    @property
+    def lock_path(self) -> Path:
+        return (self.home_dir / "pulse.lock").resolve()
+
+    @property
+    def logs_dir(self) -> Path:
+        return (self.home_dir / "logs").resolve()
+
+    @property
+    def runtime_settings_path(self) -> Path:
+        return (self.home_dir / "run" / "agy_settings.json").resolve()
+
+
+def _merge_dataclass(obj: Any, data: dict[str, Any]) -> None:
+    for key, value in data.items():
+        if hasattr(obj, key):
+            setattr(obj, key, value)
+
+
+def load_config(config_path: Path | None = None, home_dir: Path | None = None) -> PulseConfig:
+    home = (home_dir or default_home_dir()).expanduser().resolve()
+    cfg = PulseConfig(home_dir=home)
+    path = config_path or (home / "config.toml")
+    if not path.is_file():
+        return cfg
+
+    raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    if "workspace_dir" in raw and raw["workspace_dir"]:
+        cfg.workspace_dir = Path(str(raw["workspace_dir"])).expanduser().resolve()
+
+    if isinstance(raw.get("agy"), dict):
+        _merge_dataclass(cfg.agy, raw["agy"])
+    if isinstance(raw.get("policy"), dict):
+        _merge_dataclass(cfg.policy, raw["policy"])
+    if isinstance(raw.get("router"), dict):
+        _merge_dataclass(cfg.router, raw["router"])
+    if isinstance(raw.get("telegram"), dict):
+        tg = dict(raw["telegram"])
+        if "chat_id" in tg:
+            tg["chat_id"] = str(tg["chat_id"])
+        if "allowed_users" in tg:
+            tg["allowed_users"] = [str(x) for x in tg["allowed_users"]]
+        _merge_dataclass(cfg.telegram, tg)
+    if isinstance(raw.get("email"), dict):
+        _merge_dataclass(cfg.email, raw["email"])
+    if isinstance(raw.get("calendar"), dict):
+        cal_raw = dict(raw["calendar"])
+        sources_raw = cal_raw.pop("sources", {})
+        _merge_dataclass(cfg.calendar, cal_raw)
+        if isinstance(sources_raw, dict):
+            for name, src in sources_raw.items():
+                if isinstance(src, dict):
+                    s = CalendarSourceConfig(name=str(name))
+                    _merge_dataclass(s, src)
+                    cfg.calendar.sources.append(s)
+    if isinstance(raw.get("webhook"), dict):
+        wh_raw = dict(raw["webhook"])
+        routes_raw = wh_raw.pop("routes", {})
+        _merge_dataclass(cfg.webhook, wh_raw)
+        if isinstance(routes_raw, dict):
+            for name, rdata in routes_raw.items():
+                if isinstance(rdata, dict):
+                    r = WebhookRouteConfig(name=str(name))
+                    _merge_dataclass(r, rdata)
+                    cfg.webhook.routes[str(name)] = r
+    if isinstance(raw.get("schedule"), dict):
+        _merge_dataclass(cfg.schedule, raw["schedule"])
+
+    return cfg
+
+
+EXAMPLE_CONFIG_TOML = """# agy-pulse 설정 파일 (~/.agy-pulse/config.toml)
+# 시크릿(토큰/비밀번호)은 이 파일에 적지 말고 ~/.agy-pulse/.env (chmod 600)에 두세요.
+
+# workspace_dir = "~/.agy-pulse/workspace"
+
+[agy]
+binary = "agy"
+main_model = "gemini-4-hydrogen-medium"
+triage_model = "gemini-4-hydrogen-low"
+triage_enabled = true
+mode = "auto"                   # auto | accept-edits | plan
+sandbox = false                 # true 시 네트워크 CLI(himalaya/calendar 등)가 차단될 수 있음
+use_shared_server = false       # true 시 `agy server start` 공유 서버에 붙음
+turn_timeout_seconds = 600.0
+triage_timeout_seconds = 60.0
+rollover_input_tokens = 120000  # 이 토큰을 넘으면 memory 정리 후 새 세션으로 롤오버
+rollover_max_turns = 60
+triage_max_turns = 30
+extra_dirs = []                 # 예: ["~/vault"]
+
+[policy]
+mode = "hybrid"                 # hybrid | strict | autonomous
+approval_timeout_seconds = 240.0
+hook_timeout_seconds = 300
+allow_read_mcp_tools = []       # 예: ["paseo/list_agents", "paseo/get_agent_status"]
+
+[router]
+timezone = "Asia/Seoul"
+batch_window_seconds = 3.0
+dedupe_ttl_seconds = 300.0
+cooldown_seconds = 30.0
+quiet_hours_enabled = false
+quiet_hours_start = "23:00"
+quiet_hours_end = "07:30"
+send_typing_action = true
+
+[telegram]
+enabled = true
+token_env = "TELEGRAM_BOT_TOKEN"
+chat_id = ""                    # 예: "123456789"
+allowed_users = []              # 비어 있으면 모든 수신 메시지 무시! 예: ["123456789"]
+poll_timeout_seconds = 30
+max_attachment_mb = 20
+
+[email]
+enabled = false
+host = "imap.gmail.com"
+port = 993
+username = ""
+password_env = "PULSE_EMAIL_PASSWORD"
+folder = "INBOX"
+use_idle = true                 # IMAP IDLE 실시간 푸시 (미지원 서버는 자동 폴링 폴백)
+poll_interval_seconds = 60.0
+vip_senders = []
+ignore_senders = ["*noreply*", "*no-reply*", "*mailer-daemon*"]
+
+[calendar]
+enabled = false
+poll_interval_seconds = 180.0
+lookahead_hours = 24
+remind_minutes = [60, 15]
+notify_changes = true
+
+# [calendar.sources.personal]
+# kind = "caldav"               # caldav | ics_url | ics_file
+# url = "https://caldav.example.com/user/calendar/"
+# username = ""
+# password_env = "PULSE_CALDAV_PASSWORD"
+
+[webhook]
+enabled = false
+host = "127.0.0.1"
+port = 8765
+require_auth = true
+default_secret_env = "PULSE_WEBHOOK_SECRET"
+
+# [webhook.routes.github]
+# secret_env = "GITHUB_WEBHOOK_SECRET"
+# signature_header = "X-Hub-Signature-256"
+# trust = "untrusted"
+# bypass_triage = false
+# priority = "normal"
+
+[schedule]
+enabled = true
+poll_interval_seconds = 5.0
+"""
+
+EXAMPLE_ENV = """# chmod 600 ~/.agy-pulse/.env
+TELEGRAM_BOT_TOKEN=
+# PULSE_EMAIL_PASSWORD=
+# PULSE_CALDAV_PASSWORD=
+# PULSE_WEBHOOK_SECRET=
+"""

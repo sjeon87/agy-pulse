@@ -1,0 +1,130 @@
+# agy-pulse
+
+[English](README.md) | **한국어**
+
+<a href="https://www.buymeacoffee.com/lungo" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me A Coffee" height="41" width="174"></a>
+
+**Thin Sensor/Router Daemon + Persistent `agy` CLI Pipe** 구조의 상시·프로액티브 개인 에이전트입니다.
+
+도구·스킬·MCP·메모리는 전부 로그인된 **`agy` CLI**가 직접 소유하고, 앞단의 경량 데몬(`agy-pulse`)은 오직 **센서 감지 · 2단 트리아지 · 상주 파이프 관리 · 텔레그램 입출력 · `PreToolUse` 실시간 승인 게이트**만 담당합니다.
+
+- **핵심 의존성 제로**: Python 3.11+ 표준 라이브러리만 사용
+- **구독 계정 그대로**: 별도 API 키 없이 로그인된 `agy` CLI Google 계정 쿼터 사용
+- **콜드스타트 제거 & 캐시 유지**: `agy --input-format stream-json --output-format stream-json` 상주 프로세스 + 재시작 시 `--conversation <id>` 자동 복구
+- **턴 중간 텔레그램 실시간 승인**: `.agents/hooks.json`의 `PreToolUse` 훅이 Unix 소켓(`0600`)으로 데몬에 문의해 텔레그램 인라인 버튼(`✅ 승인` / `❌ 거절`)으로 턴을 끊지 않고 도구 실행을 승인·거절
+
+## 아키텍처
+
+```text
+[센서 레이어 (asyncio)]
+  ├─ Telegram : 롱폴링 + 첨부 다운로드 + 원격 명령(/status /stop /approve …)
+  ├─ Email    : IMAP IDLE 실시간 푸시 (읽기전용 SELECT, 폴링 자동 폴백)
+  ├─ Calendar : CalDAV / ICS URL / 로컬 .ics (RFC 5545 + RRULE, 임박/변경 감지)
+  ├─ Webhook  : 로컬 HTTP 서버 (/hooks/<route>, HMAC-SHA256 / Bearer 검증)
+  └─ Schedule : SQLite Cron + 일회성 타이머 (agy가 직접 자기 예약 가능)
+          │
+          ▼  Event (dedupe · quiet-hours · trust tag)
+[얇은 라우터 & 2단 파이프]
+  ├─ Triage Pipe : agy (gemini-4-hydrogen-low, 도구 완전 차단)
+  │    └─ drop | digest(브리핑 버퍼) | notify(1줄 알림) | escalate(메인 전달)
+  └─ Main Pipe   : agy (gemini-4-hydrogen-medium / 지정 모델, 상주 세션)
+       • 도구·스킬(himalaya, calendar, what-now, clip, MCP 등) 직접 사용
+       • 메모리: ~/.agy-pulse/workspace/memory/{MEMORY.md,ACTIVE.md,daily/}
+       • 자동 롤오버: 토큰/턴 임계치 도달 시 memory/ 정리 후 새 대화로 전환
+          │
+          ▼
+[.agents/hooks.json] ──(Unix Socket 0600)──▶ 데몬 ──▶ Telegram 인라인 승인
+  ├─ PreToolUse : 하이브리드 승인 게이트 (실패 시 fail-closed deny)
+  └─ PostToolUse: 출력 내 시크릿 자동 마스킹
+```
+
+### 경량 트리아지 파이프의 역할
+
+1. **노이즈 컷 & 컨텍스트 보호**: 외부 이메일·웹훅 중 뉴스레터/광고/단순 핑을 저비용 `gemini-4-hydrogen-low`로 걸러 메인 세션의 컨텍스트와 프롬프트 캐시를 보호합니다. (텔레그램 직접 메시지·예약 메인 프롬프트는 트리아지를 건너뛰고 즉시 메인 파이프로 전달)
+2. **4단 라우팅**:
+   - `drop`: 무시 (감사 로그만 기록)
+   - `digest`: SQLite 다이제스트 버퍼에 저장 (정기 브리핑이나 `/digest` 시 묶어서 처리)
+   - `notify`: 메인 파이프를 깨우지 않고 1줄 요약만 즉시 텔레그램 알림
+   - `escalate`: 조사·도구 호출·답장 초안 등 깊은 처리가 필요할 때만 정제된 브리프와 함께 메인 파이프 호출
+3. **간접 프롬프트 인젝션 1차 완충**: 도구 권한이 원천 차단된 파이프에서 외부 데이터를 먼저 구조화합니다. (`/triage off`로 언제든 비활성화 가능)
+
+## 하이브리드 승인 정책 (`[policy] mode = "hybrid"`)
+
+| 상황 | 동작 |
+|---|---|
+| `triage` 파이프의 모든 도구 호출 | 무조건 **차단 (`deny`)** |
+| 민감 경로(`.env`, `config.toml`, `pulse.db`, `run/`, `~/.ssh`, `~/.aws` 등) | 무조건 **차단 (`deny`)** |
+| 읽기 전용 내장 도구 (`read_file`, `grep_search`, `search_web` 등) | **자동 허용** |
+| 허용된 읽기 전용 셸 명령 (`himalaya envelope list`, `git status` 등, 메타문자 없음) | **자동 허용** |
+| 킬 스위치(`/stop`) 활성 중 모든 쓰기/외부 도구 | **차단 (`deny`)** |
+| 신뢰 턴(텔레그램/예약/캘린더)의 `workspace/memory/` 편집 및 `agy-pulse schedule` | **자동 허용** |
+| 비신뢰 턴(이메일/웹훅)의 모든 쓰기·셸·MCP·예약, 또는 일반 셸·외부 전송 | **텔레그램 인라인 버튼 승인** (타임아웃 시 자동 거절) |
+
+## 빠른 시작
+
+```bash
+git clone https://github.com/sjeon87/agy-pulse.git
+cd agy-pulse
+uv sync
+uv run agy-pulse init
+```
+
+1. `~/.agy-pulse/.env` (`chmod 600`)에 시크릿 입력:
+   ```bash
+   TELEGRAM_BOT_TOKEN=123456789:...
+   # 필요 시 추가:
+   # PULSE_EMAIL_PASSWORD=...
+   # PULSE_CALDAV_PASSWORD=...
+   # PULSE_WEBHOOK_SECRET=...
+   ```
+2. `~/.agy-pulse/config.toml`에서 `[telegram]`의 `chat_id`와 `allowed_users` 설정 (필수 — `allowed_users`가 비어 있으면 보안을 위해 모든 수신 메시지를 무시합니다).
+3. 연결 점검 및 실행:
+   ```bash
+   uv run agy-pulse doctor --live
+   uv run agy-pulse telegram-test "연결 확인"
+   uv run agy-pulse ask "안녕! 네가 쓸 수 있는 memory/ 구조를 확인해줘"
+   uv run agy-pulse run
+   ```
+
+## 상시 운영 (macOS `launchd`)
+
+```bash
+uv run agy-pulse service install   # ~/Library/LaunchAgents/com.agy-pulse.daemon.plist 등록 및 시작
+uv run agy-pulse service status    # 실행 상태 · PID 확인
+uv run agy-pulse service logs -n 80
+uv run agy-pulse service restart | stop | uninstall
+```
+
+## 예약 작업 & 웹훅 테스트
+
+```bash
+# 정기 브리핑 예약 (매일 오전 8시 30분, 누적 다이제스트 + 일정/메모리 브리핑)
+uv run agy-pulse schedule add --cron "30 8 * * *" --target digest --name "아침 브리핑" "오늘 일정과 누적 알림을 정리해줘"
+
+# 일회성 예약 (30분 뒤 메인 agy 깨우기)
+uv run agy-pulse schedule add --in 30m --target main "방금 보낸 메일 답장 왔는지 himalaya로 확인해줘"
+
+uv run agy-pulse schedule list
+
+# 로컬 웹훅 테스트 (config.toml에서 [webhook] enabled = true 후)
+uv run agy-pulse webhook-test github --body '{"action":"opened","title":"PR #12"}'
+```
+
+## 텔레그램 원격 제어 명령
+
+- `/status`: 데몬 가동 시간, 메인/트리아지 파이프 상태, 캐시/토큰 사용량, 승인 대기·예약 수
+- `/stop` / `/resume`: 킬 스위치 켜기/끄기 (진행 중 턴을 기다리지 않고 즉시 반영)
+- `/approve [id]` / `/reject [id]`: 인라인 버튼 대신 텍스트로 승인/거절
+- `/new`: 메인 `agy` 대화를 새 세션으로 즉시 초기화
+- `/rotate`: `memory/`에 핵심 맥락 정리 후 새 세션으로 롤오버
+- `/model [slug]`: 메인 파이프 모델 조회 또는 기존 대화를 유지한 채 즉시 전환 (예: `/model gemini-4-neon-medium`)
+- `/triage [on|off]`: 경량 트리아지 파이프 실시간 토글
+- `/schedule`: 활성 예약 목록 조회
+- `/digest`: 버퍼에 쌓인 다이제스트 브리핑 즉시 생성
+- `/cancel`: 응답이 지연된 메인 턴 중단
+
+## 개발 및 테스트
+
+```bash
+uv run pytest -v
+```

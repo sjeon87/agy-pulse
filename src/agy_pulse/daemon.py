@@ -1,0 +1,351 @@
+"""Always-on daemon orchestrating sensors, hook IPC gate, Telegram UX, and Agy pipes."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+import itertools
+import logging
+import signal
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from agy_pulse.agy_pipe import AgyPipeWorker
+from agy_pulse.config import PulseConfig
+from agy_pulse.env import ProcessLock
+from agy_pulse.hook_server import HookServer
+from agy_pulse.policy import PolicyEngine
+from agy_pulse.router import EventRouter
+from agy_pulse.sensors.calendar import CalendarSensor
+from agy_pulse.sensors.email import EmailSensor
+from agy_pulse.sensors.schedule import ScheduleSensor
+from agy_pulse.sensors.webhook import WebhookSensor
+from agy_pulse.store import PulseStore
+from agy_pulse.telegram import TelegramClient
+from agy_pulse.types import ActiveTurnContext, ApprovalRequest, Event
+
+log = logging.getLogger(__name__)
+
+HELP_TEXT = """🤖 agy-pulse 원격 제어 명령
+• /status — 데몬·파이프·토큰·예약·승인 대기 상태
+• /stop — 킬 스위치 ON (모든 쓰기/외부 도구 즉시 차단)
+• /resume — 킬 스위치 OFF
+• /approve [id] — 대기 중인 도구 실행 승인
+• /reject [id] — 대기 중인 도구 실행 거절
+• /new — 메인 agy 세션을 새 대화로 초기화
+• /rotate — memory/ 정리 후 새 세션으로 롤오버
+• /model [slug] — 메인 파이프 모델 조회 또는 즉시 변경
+• /triage [on|off] — 경량 트리아지 파이프 켜기/끄기
+• /schedule — 등록된 예약 작업 목록
+• /digest — 누적된 다이제스트 브리핑 즉시 실행
+• /cancel — 현재 실행 중인 메인 턴 강제 중단
+• /help — 도움말"""
+
+
+class PulseDaemon:
+    """Thin always-on supervisor gluing sensors, Telegram, hooks, and persistent agy pipes."""
+
+    def __init__(self, cfg: PulseConfig) -> None:
+        self.cfg = cfg
+        self.started_at = datetime.now(timezone.utc)
+        self.stop_event = asyncio.Event()
+        self._queue: asyncio.PriorityQueue[tuple[int, int, Event]] = asyncio.PriorityQueue()
+        self._seq = itertools.count()
+
+        self.lock = ProcessLock(cfg.lock_path)
+        self.store = PulseStore(cfg.db_path)
+
+        from agy_pulse.workspace import ensure_workspaces
+
+        self.main_ws, self.triage_ws, self.settings_path = ensure_workspaces(cfg)
+        self.policy = PolicyEngine(cfg.policy, home_dir=cfg.home_dir, workspace_dir=self.main_ws)
+        self.telegram = TelegramClient(
+            cfg.telegram,
+            store=self.store,
+            attachments_dir=self.main_ws / "inbox" / "attachments",
+        )
+
+        self.main_pipe = AgyPipeWorker(
+            lane="main",
+            model=cfg.agy.main_model,
+            workspace_dir=self.main_ws,
+            settings_path=self.settings_path,
+            socket_path=cfg.socket_path,
+            home_dir=cfg.home_dir,
+            pipe_cfg=cfg.agy,
+            hook_timeout_seconds=cfg.policy.hook_timeout_seconds,
+            extra_dirs=cfg.agy.extra_dirs,
+            on_conversation_id=self._persist_main_conv_id,
+        )
+        self.triage_pipe: AgyPipeWorker | None = None
+        if cfg.agy.triage_enabled:
+            self.triage_pipe = AgyPipeWorker(
+                lane="triage",
+                model=cfg.agy.triage_model,
+                workspace_dir=self.triage_ws,
+                settings_path=self.settings_path,
+                socket_path=cfg.socket_path,
+                home_dir=cfg.home_dir,
+                pipe_cfg=cfg.agy,
+                hook_timeout_seconds=15,
+                sandbox=True,
+                mode="plan",
+            )
+
+        self.hook_server = HookServer(
+            socket_path=cfg.socket_path,
+            policy=self.policy,
+            store=self.store,
+            get_active_turn=self._get_active_turn,
+            is_kill_switch=self.is_kill_switch,
+            on_approval_request=self._on_approval_request,
+            on_approval_resolved=self._on_approval_resolved,
+            on_wait_start=self._on_wait_start,
+            on_wait_end=self._on_wait_end,
+        )
+
+        self.router = EventRouter(
+            cfg=cfg,
+            store=self.store,
+            telegram=self.telegram,
+            main_pipe=self.main_pipe,
+            triage_pipe=self.triage_pipe,
+        )
+
+        self.sensors = [
+            ScheduleSensor(cfg.schedule, self.store),
+            EmailSensor(cfg.email, self.store),
+            CalendarSensor(cfg.calendar, self.store, timezone_name=cfg.router.timezone),
+            WebhookSensor(cfg.webhook),
+        ]
+
+    def _persist_main_conv_id(self, conv_id: str) -> None:
+        if conv_id:
+            self.store.set_kv("agy:main:conversation_id", conv_id)
+        else:
+            self.store.delete_kv("agy:main:conversation_id")
+
+    def is_kill_switch(self) -> bool:
+        return self.store.get_kv("daemon:kill_switch") == "1"
+
+    def set_kill_switch(self, active: bool) -> None:
+        self.store.set_kv("daemon:kill_switch", "1" if active else "0")
+
+    def _get_active_turn(self, lane: str) -> ActiveTurnContext | None:
+        if lane == "triage" and self.triage_pipe is not None:
+            return self.triage_pipe.active_turn
+        return self.main_pipe.active_turn
+
+    def _on_wait_start(self, lane: str) -> None:
+        if lane == "main":
+            self.main_pipe.pause_watchdog()
+
+    def _on_wait_end(self, lane: str) -> None:
+        if lane == "main":
+            self.main_pipe.resume_watchdog()
+
+    async def _on_approval_request(self, req: ApprovalRequest) -> None:
+        chat_id = self.main_pipe.active_turn.reply_chat_id if self.main_pipe.active_turn else None
+        await self.telegram.send_approval_card(req, chat_id=chat_id)
+
+    async def _on_approval_resolved(self, req: ApprovalRequest, approved: bool, reason: str) -> None:
+        await self.telegram.mark_approval_resolved(req, approved, reason)
+
+    async def emit(self, ev: Event) -> None:
+        # Higher Priority enum value runs first -> negate for min-heap PriorityQueue
+        await self._queue.put((-int(ev.priority), next(self._seq), ev))
+
+    async def handle_approval_callback(self, req_id: str, approved: bool, actor: str) -> str:
+        req = self.hook_server.resolve_approval(
+            req_id,
+            approved=approved,
+            reason=f"{'승인' if approved else '거절'} ({actor})",
+        )
+        if req is None:
+            return "이미 처리되었거나 만료된 요청입니다."
+        return "✅ 승인 처리됨" if approved else "❌ 거절 처리됨"
+
+    async def handle_telegram_command(self, chat_id: str, cmd: str, arg: str) -> str | None:
+        if cmd in ("/help", "/start"):
+            return HELP_TEXT
+
+        if cmd == "/status":
+            return self.format_status()
+
+        if cmd in ("/stop", "/pause"):
+            self.set_kill_switch(True)
+            self.store.audit("daemon.kill_switch", "telegram", "Kill switch enabled")
+            return "🛑 킬 스위치가 켜졌습니다. 모든 쓰기·외부 도구 실행이 차단됩니다. (`/resume`으로 해제)"
+
+        if cmd == "/resume":
+            self.set_kill_switch(False)
+            self.store.audit("daemon.kill_switch", "telegram", "Kill switch disabled")
+            return "▶️ 킬 스위치가 해제되었습니다."
+
+        if cmd == "/approve":
+            req = (
+                self.hook_server.resolve_approval(arg, approved=True, reason="Telegram /approve")
+                if arg
+                else self.hook_server.resolve_single_pending(approved=True, reason="Telegram /approve")
+            )
+            if req is None:
+                pending = self.hook_server.pending_requests
+                if not pending:
+                    return "대기 중인 승인 요청이 없습니다."
+                ids = ", ".join(r.id for r in pending)
+                return f"여러 요청이 대기 중입니다. ID를 지정하세요: {ids}"
+            return f"✅ 승인됨: {req.id} ({req.tool_name})"
+
+        if cmd == "/reject":
+            req = (
+                self.hook_server.resolve_approval(arg, approved=False, reason="Telegram /reject")
+                if arg
+                else self.hook_server.resolve_single_pending(approved=False, reason="Telegram /reject")
+            )
+            if req is None:
+                return "대기 중인 해당 승인 요청을 찾을 수 없습니다."
+            return f"❌ 거절됨: {req.id} ({req.tool_name})"
+
+        if cmd == "/new":
+            await self.main_pipe.rotate_session()
+            return "🆕 메인 agy 세션을 새 대화로 초기화했습니다."
+
+        if cmd == "/rotate":
+            asyncio.create_task(self._bg_rotate(chat_id))
+            return "🔄 memory/ 정리 후 새 세션으로 롤오버를 진행합니다…"
+
+        if cmd == "/model":
+            if not arg:
+                return f"현재 모델\n• main: `{self.main_pipe.model}`\n• triage: `{self.triage_pipe.model if self.triage_pipe else 'disabled'}`"
+            await self.main_pipe.switch_model(arg)
+            return f"🎛 메인 파이프 모델을 `{arg}`로 전환했습니다 (기존 대화 유지)."
+
+        if cmd == "/triage":
+            low = arg.lower()
+            if low == "on":
+                if self.triage_pipe is None:
+                    return "트리아지 파이프가 설정에서 비활성화되어 있습니다 (`[agy] triage_enabled = true` 필요)."
+                self.router.triage_enabled = True
+                return "🟢 경량 트리아지 파이프 활성화됨"
+            if low == "off":
+                self.router.triage_enabled = False
+                return "⚪ 경량 트리아지 파이프 비활성화됨 (모든 이벤트가 메인 파이프로 직접 전달)"
+            state = "ON" if self.router.triage_enabled else "OFF"
+            return f"트리아지 상태: {state} (`/triage on` 또는 `/triage off`)"
+
+        if cmd == "/schedule":
+            jobs = self.store.list_schedules(include_disabled=False)
+            if not jobs:
+                return "등록된 활성 예약 작업이 없습니다."
+            tz = ZoneInfo(self.cfg.router.timezone)
+            lines = ["📅 활성 예약 작업"]
+            for j in jobs[:15]:
+                nxt = datetime.fromisoformat(j.next_run_at).astimezone(tz).strftime("%m-%d %H:%M")
+                lines.append(f"• {j.id} [{j.kind}:{j.target}] {j.name} (다음: {nxt})")
+            return "\n".join(lines)
+
+        if cmd == "/digest":
+            count = self.store.count_unflushed_digest()
+            if count == 0:
+                return "누적된 다이제스트 항목이 없습니다."
+            asyncio.create_task(self.router.run_digest_briefing(reply_chat_id=chat_id))
+            return f"📰 다이제스트 {count}건을 정리해 브리핑을 생성합니다…"
+
+        if cmd == "/cancel":
+            await self.main_pipe.cancel_active_turn()
+            return "⏹ 현재 메인 파이프 턴을 중단했습니다. 다음 메시지에서 기존 대화를 이어갑니다."
+
+        # Unknown slash command -> let agy handle it normally if desired
+        return None
+
+    async def _bg_rotate(self, chat_id: str) -> None:
+        await self.router.flush_and_rotate_main()
+        await self.telegram.send_message("✅ memory/ 정리 및 새 세션 롤오버 완료.", chat_id=chat_id)
+
+    def format_status(self) -> str:
+        uptime_s = int((datetime.now(timezone.utc) - self.started_at).total_seconds())
+        h, rem = divmod(uptime_s, 3600)
+        m, s = divmod(rem, 60)
+        ms = self.main_pipe.status_dict()
+        ts = self.triage_pipe.status_dict() if self.triage_pipe else None
+        pending = len(self.hook_server.pending_requests)
+        digests = self.store.count_unflushed_digest()
+        scheds = len(self.store.list_schedules(include_disabled=False))
+
+        lines = [
+            f"⚡ agy-pulse 상태 (가동 {h}h {m}m {s}s)",
+            f"• 킬 스위치: {'🛑 ON' if self.is_kill_switch() else '🟢 OFF'} | 정책: {self.cfg.policy.mode}",
+            f"• Main 파이프: {'실행중' if ms['running'] else '대기'} (model={ms['model']}, turns={ms['turns_in_session']}, cache_read={ms['cumulative_cache_read_tokens']:,}, conv={(ms['conversation_id'] or '-')[:8]})",
+        ]
+        if ts:
+            lines.append(
+                f"• Triage 파이프: {'ON' if self.router.triage_enabled else 'OFF'} (model={ts['model']}, turns={ts['turns_in_session']})"
+            )
+        lines.append(f"• 대기 큐: {self._queue.qsize()} | 승인 대기: {pending} | 다이제스트 버퍼: {digests} | 활성 예약: {scheds}")
+        return "\n".join(lines)
+
+    async def _consumer_loop(self) -> None:
+        while not self.stop_event.is_set():
+            get_task = asyncio.create_task(self._queue.get())
+            stop_task = asyncio.create_task(self.stop_event.wait())
+            done, pending = await asyncio.wait({get_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+            for p in pending:
+                p.cancel()
+            if stop_task in done:
+                break
+            _, _, ev = get_task.result()
+            try:
+                await self.router.handle_event(ev)
+            except Exception as exc:
+                log.exception("Unhandled error routing event %s: %s", ev.id, exc)
+            finally:
+                self._queue.task_done()
+
+    async def run(self) -> None:
+        with self.lock:
+            loop = asyncio.get_running_loop()
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                try:
+                    loop.add_signal_handler(sig, self.stop_event.set)
+                except NotImplementedError:
+                    pass
+
+            await self.hook_server.start()
+
+            saved_conv = self.store.get_kv("agy:main:conversation_id")
+            await self.main_pipe.start(resume_conversation_id=saved_conv)
+            if self.triage_pipe is not None:
+                await self.triage_pipe.start()
+
+            tasks: list[asyncio.Task[Any]] = [
+                asyncio.create_task(self._consumer_loop(), name="event-consumer"),
+                asyncio.create_task(
+                    self.telegram.run_polling(
+                        emit=self.emit,
+                        on_command=self.handle_telegram_command,
+                        on_approval_callback=self.handle_approval_callback,
+                        stop_event=self.stop_event,
+                    ),
+                    name="sensor-telegram",
+                ),
+            ]
+            for sensor in self.sensors:
+                tasks.append(asyncio.create_task(sensor.run(self.emit, self.stop_event), name=f"sensor-{sensor.name}"))
+
+            self.store.audit("daemon.start", "system", "agy-pulse daemon started")
+            log.info("agy-pulse daemon ready (workspace=%s)", self.main_ws)
+
+            try:
+                await self.stop_event.wait()
+            finally:
+                log.info("Shutting down agy-pulse daemon...")
+                self.stop_event.set()
+                for t in tasks:
+                    t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                await self.hook_server.stop()
+                await self.main_pipe.stop()
+                if self.triage_pipe is not None:
+                    await self.triage_pipe.stop()
+                self.store.audit("daemon.stop", "system", "agy-pulse daemon stopped")
+                self.store.close()

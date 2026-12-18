@@ -1,0 +1,221 @@
+"""Unix domain socket IPC server handling agy PreToolUse and PostToolUse hooks."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+import json
+import logging
+import os
+from pathlib import Path
+from typing import Any
+import uuid
+
+from agy_pulse.policy import PolicyEngine
+from agy_pulse.security import redact_secrets
+from agy_pulse.store import PulseStore
+from agy_pulse.types import ActiveTurnContext, ApprovalRequest, TrustLevel
+
+log = logging.getLogger(__name__)
+
+ApprovalNotifier = Callable[[ApprovalRequest], Awaitable[None]]
+ApprovalResolvedNotifier = Callable[[ApprovalRequest, bool, str], Awaitable[None]]
+WatchdogCallback = Callable[[str], None]
+
+
+class HookServer:
+    """Listens on a 0600 Unix socket and gates live agy tool calls."""
+
+    def __init__(
+        self,
+        *,
+        socket_path: Path,
+        policy: PolicyEngine,
+        store: PulseStore,
+        get_active_turn: Callable[[str], ActiveTurnContext | None],
+        is_kill_switch: Callable[[], bool],
+        on_approval_request: ApprovalNotifier | None = None,
+        on_approval_resolved: ApprovalResolvedNotifier | None = None,
+        on_wait_start: WatchdogCallback | None = None,
+        on_wait_end: WatchdogCallback | None = None,
+    ) -> None:
+        self.socket_path = socket_path
+        self.policy = policy
+        self.store = store
+        self.get_active_turn = get_active_turn
+        self.is_kill_switch = is_kill_switch
+        self.on_approval_request = on_approval_request
+        self.on_approval_resolved = on_approval_resolved
+        self.on_wait_start = on_wait_start
+        self.on_wait_end = on_wait_end
+
+        self._server: asyncio.AbstractServer | None = None
+        self._pending: dict[str, tuple[ApprovalRequest, asyncio.Future[tuple[bool, str]]]] = {}
+
+    @property
+    def pending_requests(self) -> list[ApprovalRequest]:
+        return [req for req, _ in self._pending.values()]
+
+    async def start(self) -> None:
+        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.socket_path.parent, 0o700)
+        except OSError:
+            pass
+        if self.socket_path.exists():
+            self.socket_path.unlink()
+        self._server = await asyncio.start_unix_server(self._handle_client, path=str(self.socket_path))
+        try:
+            os.chmod(self.socket_path, 0o600)
+        except OSError:
+            pass
+        log.info("Hook IPC server listening on %s", self.socket_path)
+
+    async def stop(self) -> None:
+        for req_id in list(self._pending.keys()):
+            self.resolve_approval(req_id, approved=False, reason="Daemon shutting down")
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+        if self.socket_path.exists():
+            try:
+                self.socket_path.unlink()
+            except OSError:
+                pass
+
+    def resolve_approval(self, req_id_or_prefix: str, *, approved: bool, reason: str = "") -> ApprovalRequest | None:
+        matched_key: str | None = None
+        if req_id_or_prefix in self._pending:
+            matched_key = req_id_or_prefix
+        else:
+            candidates = [k for k in self._pending if k.startswith(req_id_or_prefix)]
+            if len(candidates) == 1:
+                matched_key = candidates[0]
+        if matched_key is None:
+            return None
+        req, fut = self._pending.pop(matched_key)
+        if not fut.done():
+            fut.set_result((approved, reason or ("Approved by user" if approved else "Rejected by user")))
+        return req
+
+    def resolve_single_pending(self, *, approved: bool, reason: str = "") -> ApprovalRequest | None:
+        if len(self._pending) != 1:
+            return None
+        only_id = next(iter(self._pending))
+        return self.resolve_approval(only_id, approved=approved, reason=reason)
+
+    async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            raw = await asyncio.wait_for(reader.read(2_000_000), timeout=10.0)
+            if not raw:
+                return
+            req = json.loads(raw.decode("utf-8").strip())
+            kind = str(req.get("kind", ""))
+            lane = str(req.get("lane", "main"))
+            payload = req.get("payload") or {}
+            if kind == "pre_tool":
+                resp = await self._handle_pre_tool(lane, payload)
+            elif kind == "post_tool":
+                resp = self._handle_post_tool(payload)
+            else:
+                resp = {"decision": "deny", "reason": f"Unknown hook kind: {kind}"}
+            writer.write((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
+            await writer.drain()
+        except Exception as exc:
+            log.exception("Hook client error: %s", exc)
+            try:
+                err = {"decision": "deny", "reason": f"Hook server internal error (fail-closed): {exc}"}
+                writer.write((json.dumps(err, ensure_ascii=False) + "\n").encode("utf-8"))
+                await writer.drain()
+            except Exception:
+                pass
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    async def _handle_pre_tool(self, lane: str, payload: dict[str, Any]) -> dict[str, Any]:
+        tool_call = payload.get("toolCall") or {}
+        tool_name = str(tool_call.get("name") or "")
+        tool_args = tool_call.get("args") or {}
+        if not isinstance(tool_args, dict):
+            tool_args = {}
+        cwd_raw = payload.get("cwd")
+        cwd = Path(cwd_raw) if isinstance(cwd_raw, str) and cwd_raw else None
+
+        turn = self.get_active_turn(lane)
+        decision = self.policy.evaluate(
+            lane=lane,
+            tool_name=tool_name,
+            tool_args=tool_args,
+            turn=turn,
+            kill_switch=self.is_kill_switch(),
+            cwd=cwd,
+        )
+
+        if decision.action == "auto_approve":
+            self.store.audit("tool.auto_approve", lane, decision.summary, {"reason": decision.reason})
+            return {"decision": "auto_approve", "reason": decision.reason}
+
+        if decision.action == "deny":
+            self.store.audit("tool.deny", lane, decision.summary, {"reason": decision.reason})
+            return {"decision": "deny", "reason": decision.reason}
+
+        # Interactive approval via Telegram (blocks PreToolUse hook cleanly until resolved).
+        if self.on_approval_request is None:
+            self.store.audit("tool.deny", lane, decision.summary, {"reason": "No approval channel configured"})
+            return {"decision": "deny", "reason": "No interactive approval channel configured"}
+
+        req = ApprovalRequest(
+            id=f"apr_{uuid.uuid4().hex[:8]}",
+            lane=lane,
+            tool_name=tool_name,
+            tool_args=tool_args,
+            summary=decision.summary,
+            reason=decision.reason,
+            turn_source=turn.source if turn else "unknown",
+            turn_trust=turn.trust if turn else TrustLevel.UNTRUSTED,
+        )
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[tuple[bool, str]] = loop.create_future()
+        self._pending[req.id] = (req, fut)
+
+        if self.on_wait_start:
+            self.on_wait_start(lane)
+        try:
+            await self.on_approval_request(req)
+            approved, reason = await asyncio.wait_for(fut, timeout=self.policy.cfg.approval_timeout_seconds)
+        except asyncio.TimeoutError:
+            self._pending.pop(req.id, None)
+            approved = False
+            reason = f"Approval timed out after {int(self.policy.cfg.approval_timeout_seconds)}s (auto-denied)"
+        finally:
+            self._pending.pop(req.id, None)
+            if self.on_wait_end:
+                self.on_wait_end(lane)
+
+        if self.on_approval_resolved:
+            try:
+                await self.on_approval_resolved(req, approved, reason)
+            except Exception as exc:
+                log.warning("Failed to update approval notification: %s", exc)
+
+        if approved:
+            self.store.audit("tool.approved", lane, req.summary, {"id": req.id, "reason": reason})
+            return {"decision": "auto_approve", "reason": reason}
+
+        self.store.audit("tool.rejected", lane, req.summary, {"id": req.id, "reason": reason})
+        return {"decision": "deny", "reason": reason}
+
+    def _handle_post_tool(self, payload: dict[str, Any]) -> dict[str, Any]:
+        result = payload.get("result")
+        if not isinstance(result, str) or not result:
+            return {}
+        redacted, labels = redact_secrets(result)
+        if not labels:
+            return {}
+        self.store.audit("tool.redacted", "post_tool", f"Redacted {', '.join(labels)}", {"labels": labels})
+        return {"overwriteResult": redacted}

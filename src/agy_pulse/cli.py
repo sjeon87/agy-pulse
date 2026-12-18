@@ -1,0 +1,399 @@
+"""CLI entrypoint for agy-pulse."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+from datetime import datetime
+import hashlib
+import hmac
+import json
+import logging
+import os
+from pathlib import Path
+import sys
+from urllib import request as urlrequest
+from zoneinfo import ZoneInfo
+
+from agy_pulse import __version__
+from agy_pulse.agy_pipe import AgyPipeWorker
+from agy_pulse.config import EXAMPLE_CONFIG_TOML, EXAMPLE_ENV, PulseConfig, default_home_dir, load_config
+from agy_pulse.daemon import PulseDaemon
+from agy_pulse.doctor import run_doctor
+from agy_pulse.env import load_dotenv_files
+from agy_pulse.hook_server import HookServer
+from agy_pulse.policy import PolicyEngine
+from agy_pulse.sensors.cron import next_cron_time, parse_oneshot_time
+from agy_pulse.service import (
+    install_service,
+    restart_service,
+    service_status,
+    start_service,
+    stop_service,
+    uninstall_service,
+)
+from agy_pulse.store import PulseStore
+from agy_pulse.telegram import TelegramClient
+from agy_pulse.types import ActiveTurnContext, TrustLevel
+from agy_pulse.workspace import ensure_workspaces
+
+
+def _setup_logging(verbose: bool = False) -> None:
+    level = logging.DEBUG if verbose else logging.INFO
+    logging.basicConfig(
+        level=level,
+        format="%(asctime)s %(levelname)-7s [%(name)s] %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+
+def _load_runtime_cfg(args: argparse.Namespace) -> PulseConfig:
+    home = Path(args.home).expanduser().resolve() if getattr(args, "home", None) else default_home_dir()
+    cfg_path = Path(args.config).expanduser().resolve() if getattr(args, "config", None) else (home / "config.toml")
+    load_dotenv_files(Path.cwd() / ".env", cfg_path.parent / ".env", home / ".env")
+    return load_config(config_path=cfg_path, home_dir=home)
+
+
+def _cmd_init(cfg: PulseConfig) -> int:
+    cfg.home_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(cfg.home_dir, 0o700)
+
+    cfg_file = cfg.home_dir / "config.toml"
+    if not cfg_file.exists():
+        cfg_file.write_text(EXAMPLE_CONFIG_TOML, encoding="utf-8")
+        os.chmod(cfg_file, 0o600)
+        print(f"Created {cfg_file}")
+    else:
+        print(f"Exists  {cfg_file}")
+
+    env_file = cfg.home_dir / ".env"
+    if not env_file.exists():
+        env_file.write_text(EXAMPLE_ENV, encoding="utf-8")
+        os.chmod(env_file, 0o600)
+        print(f"Created {env_file} (0600)")
+    else:
+        print(f"Exists  {env_file}")
+
+    main_ws, triage_ws, settings_path = ensure_workspaces(cfg)
+    print(f"Main workspace   : {main_ws}")
+    print(f"Triage workspace : {triage_ws}")
+    print(f"Runtime settings : {settings_path}")
+    print("\n다음 단계:")
+    print(f"  1) {env_file}에 TELEGRAM_BOT_TOKEN 입력")
+    print(f"  2) {cfg_file}에 [telegram] chat_id / allowed_users 설정")
+    print("  3) `agy-pulse doctor --live`로 점검 후 `agy-pulse run` 또는 `agy-pulse service install`")
+    return 0
+
+
+def _cmd_run(cfg: PulseConfig) -> int:
+    daemon = PulseDaemon(cfg)
+    try:
+        asyncio.run(daemon.run())
+    except KeyboardInterrupt:
+        return 0
+    return 0
+
+
+def _cmd_status(cfg: PulseConfig) -> int:
+    store = PulseStore(cfg.db_path)
+    try:
+        conv_id = store.get_kv("agy:main:conversation_id") or "(none)"
+        kill = store.get_kv("daemon:kill_switch") == "1"
+        scheds = store.list_schedules(include_disabled=False)
+        digests = store.count_unflushed_digest()
+        audits = store.recent_audits(limit=8)
+        print(f"agy-pulse v{__version__}")
+        print(f"Home        : {cfg.home_dir}")
+        print(f"Workspace   : {cfg.resolved_workspace}")
+        print(f"Main model  : {cfg.agy.main_model} (triage={cfg.agy.triage_model if cfg.agy.triage_enabled else 'disabled'})")
+        print(f"Policy mode : {cfg.policy.mode} | kill_switch={'ON' if kill else 'OFF'}")
+        print(f"Saved conv  : {conv_id}")
+        print(f"Schedules   : {len(scheds)} active | Digest buffer: {digests}")
+        if audits:
+            print("\nRecent audit:")
+            for a in audits:
+                print(f"  {a['ts'][:19]} [{a['category']}] ({a['source']}) {a['summary'][:90]}")
+    finally:
+        store.close()
+    return 0
+
+
+def _cmd_doctor(cfg: PulseConfig, live: bool) -> int:
+    checks = run_doctor(cfg, live=live)
+    failed = 0
+    for c in checks:
+        mark = "OK  " if (c.ok and not c.warn) else ("WARN" if c.warn else "FAIL")
+        if not c.ok:
+            failed += 1
+        print(f"[{mark}] {c.name:<16} {c.detail}")
+    return 1 if failed else 0
+
+
+async def _run_ask(cfg: PulseConfig, prompt: str, lane: str, fresh: bool) -> int:
+    main_ws, triage_ws, settings_path = ensure_workspaces(cfg)
+    store = PulseStore(cfg.db_path)
+    policy = PolicyEngine(cfg.policy, home_dir=cfg.home_dir, workspace_dir=main_ws)
+
+    active: dict[str, ActiveTurnContext | None] = {
+        lane: ActiveTurnContext(lane=lane, turn_id="cli_ask", source="cli", kind="cli.ask", trust=TrustLevel.TRUSTED, summary=prompt[:80])
+    }
+    sock_candidate = cfg.home_dir / "run" / f"ask_{os.getpid()}.sock"
+    sock_path = sock_candidate if len(str(sock_candidate).encode("utf-8")) <= 96 else Path("/tmp") / f"agyp-ask-{os.getpid()}.sock"
+    hook_server = HookServer(
+        socket_path=sock_path,
+        policy=policy,
+        store=store,
+        get_active_turn=lambda ln: active.get(ln),
+        is_kill_switch=lambda: False,
+    )
+    ws = triage_ws if lane == "triage" else main_ws
+    model = cfg.agy.triage_model if lane == "triage" else cfg.agy.main_model
+    worker = AgyPipeWorker(
+        lane=lane,
+        model=model,
+        workspace_dir=ws,
+        settings_path=settings_path,
+        socket_path=sock_path,
+        home_dir=cfg.home_dir,
+        pipe_cfg=cfg.agy,
+        sandbox=True if lane == "triage" else cfg.agy.sandbox,
+        mode="plan" if lane == "triage" else cfg.agy.mode,
+    )
+    await hook_server.start()
+    try:
+        resume_id = None if (fresh or lane == "triage") else store.get_kv("agy:main:conversation_id")
+        await worker.start(resume_conversation_id=resume_id)
+        res = await worker.send_turn(prompt, turn_context=active[lane])  # type: ignore[arg-type]
+        if lane == "main" and res.conversation_id and not fresh:
+            store.set_kv("agy:main:conversation_id", res.conversation_id)
+        print(res.response.strip())
+        if res.status != "SUCCESS":
+            print(f"[status={res.status} error={res.error}]", file=sys.stderr)
+            return 1
+        return 0
+    finally:
+        await worker.stop()
+        await hook_server.stop()
+        store.close()
+
+
+def _cmd_schedule(cfg: PulseConfig, args: argparse.Namespace) -> int:
+    store = PulseStore(cfg.db_path)
+    tz_name = cfg.router.timezone
+    tz = ZoneInfo(tz_name)
+    try:
+        sub = args.sched_cmd
+        if sub == "list":
+            jobs = store.list_schedules(include_disabled=args.all)
+            if not jobs:
+                print("등록된 예약 작업이 없습니다.")
+                return 0
+            for j in jobs:
+                nxt = datetime.fromisoformat(j.next_run_at).astimezone(tz).strftime("%Y-%m-%d %H:%M")
+                state = "ON " if j.enabled else "OFF"
+                print(f"{j.id}  [{state}] {j.kind:<4} {j.target:<6} next={nxt}  {j.name} — {j.prompt[:60]}")
+            return 0
+
+        if sub == "add":
+            if args.cron:
+                kind = "cron"
+                expr = args.cron
+                next_dt = next_cron_time(expr, tz_name)
+            elif args.in_spec:
+                kind = "once"
+                next_dt = parse_oneshot_time(args.in_spec, tz_name)
+                expr = next_dt.isoformat()
+            elif args.at_spec:
+                kind = "once"
+                next_dt = parse_oneshot_time(args.at_spec, tz_name)
+                expr = next_dt.isoformat()
+            else:
+                print("Error: --in, --at, 또는 --cron 중 하나를 지정하세요.", file=sys.stderr)
+                return 2
+
+            name = args.name or args.prompt[:40]
+            job = store.add_schedule(
+                name=name,
+                kind=kind,
+                expr=expr,
+                tz=tz_name,
+                target=args.target,
+                prompt=args.prompt,
+                next_run_at=next_dt.isoformat(),
+                max_runs=args.max_runs,
+                created_by="agent" if os.environ.get("AGY_PULSE_SOCKET") else "user",
+            )
+            nxt_local = next_dt.astimezone(tz).strftime("%Y-%m-%d %H:%M %Z")
+            print(f"Added {job.id} ({job.kind}/{job.target}) next={nxt_local}: {job.name}")
+            return 0
+
+        if sub == "pause":
+            job = store.set_schedule_enabled(args.id, False)
+            print(f"Paused {job.id}" if job else f"Not found: {args.id}")
+            return 0 if job else 1
+
+        if sub == "resume":
+            job = store.set_schedule_enabled(args.id, True)
+            print(f"Resumed {job.id}" if job else f"Not found: {args.id}")
+            return 0 if job else 1
+
+        if sub == "delete":
+            job = store.delete_schedule(args.id)
+            print(f"Deleted {job.id}" if job else f"Not found: {args.id}")
+            return 0 if job else 1
+    finally:
+        store.close()
+    return 0
+
+
+def _cmd_webhook_test(cfg: PulseConfig, route: str, body_str: str) -> int:
+    url = f"http://{cfg.webhook.host}:{cfg.webhook.port}/hooks/{route}"
+    body = body_str.encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    route_cfg = cfg.webhook.routes.get(route)
+    secret = (route_cfg.secret() if route_cfg else "") or cfg.webhook.default_secret()
+    if secret:
+        sig = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+        sig_hdr = route_cfg.signature_header if route_cfg else "X-Hub-Signature-256"
+        headers[sig_hdr] = f"sha256={sig}"
+    req = urlrequest.Request(url, data=body, headers=headers, method="POST")
+    with urlrequest.urlopen(req, timeout=10.0) as resp:
+        print(f"HTTP {resp.status}: {resp.read().decode('utf-8', errors='replace')}")
+    return 0
+
+
+def _cmd_telegram_test(cfg: PulseConfig, message: str) -> int:
+    store = PulseStore(cfg.db_path)
+    try:
+        client = TelegramClient(cfg.telegram, store=store, attachments_dir=cfg.resolved_workspace / "inbox" / "attachments")
+        msg_id = asyncio.run(client.send_message(message))
+        print(f"Sent Telegram message_id={msg_id}")
+        return 0 if msg_id is not None else 1
+    finally:
+        store.close()
+
+
+def _cmd_service(cfg: PulseConfig, args: argparse.Namespace) -> int:
+    sub = args.svc_cmd
+    if sub == "install":
+        p = install_service(cfg)
+        print(f"Installed & started launchd agent: {p}")
+        return 0
+    if sub == "uninstall":
+        removed = uninstall_service()
+        print("Uninstalled launchd agent." if removed else "Service plist was not installed.")
+        return 0
+    if sub == "start":
+        res = start_service()
+        print(res.stdout or res.stderr or "Started.")
+        return res.returncode
+    if sub == "stop":
+        res = stop_service()
+        print(res.stdout or res.stderr or "Stopped.")
+        return res.returncode
+    if sub == "restart":
+        res = restart_service(cfg)
+        print(res.stdout or res.stderr or "Restarted.")
+        return res.returncode
+    if sub == "status":
+        print(service_status())
+        return 0
+    if sub == "logs":
+        n = args.lines
+        for name in ("daemon.out.log", "daemon.err.log"):
+            p = cfg.logs_dir / name
+            print(f"=== {p} ===")
+            if p.exists():
+                lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+                print("\n".join(lines[-n:]))
+            else:
+                print("(empty)")
+        return 0
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="agy-pulse", description="Thin proactive sensor & router daemon for Agy CLI")
+    p.add_argument("--version", action="version", version=f"agy-pulse {__version__}")
+    p.add_argument("--home", help="Override AGY_PULSE_HOME directory")
+    p.add_argument("--config", help="Override config.toml path")
+    p.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging")
+
+    sub = p.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("init", help="Initialize ~/.agy-pulse config, .env, and agy workspaces")
+    sub.add_parser("run", help="Run the always-on proactive daemon in the foreground")
+    sub.add_parser("status", help="Show daemon config, saved session, and recent audits")
+
+    p_doc = sub.add_parser("doctor", help="Diagnose agy CLI, hooks, Telegram, and sensor readiness")
+    p_doc.add_argument("--live", action="store_true", help="Perform live network checks (Telegram getMe)")
+
+    p_ask = sub.add_parser("ask", help="Send a single test turn through the agy pipe & hook gate")
+    p_ask.add_argument("prompt", help="Prompt text")
+    p_ask.add_argument("--lane", choices=["main", "triage"], default="main")
+    p_ask.add_argument("--new", action="store_true", help="Start a fresh conversation instead of resuming")
+
+    p_sch = sub.add_parser("schedule", help="Manage persistent cron / one-shot schedules")
+    sch_sub = p_sch.add_subparsers(dest="sched_cmd", required=True)
+    p_sl = sch_sub.add_parser("list", help="List schedules")
+    p_sl.add_argument("--all", action="store_true", help="Include disabled/completed jobs")
+
+    p_sa = sch_sub.add_parser("add", help="Add a cron or one-shot schedule")
+    p_sa.add_argument("prompt", help="Instruction or notification text")
+    p_sa.add_argument("--in", dest="in_spec", help="Relative delay (e.g. 30m, 2h, 45s)")
+    p_sa.add_argument("--at", dest="at_spec", help='Wall-clock time (e.g. "15:30", "2026-12-20 09:00")')
+    p_sa.add_argument("--cron", help='5-field cron (e.g. "0 8 * * mon-fri" or "@daily")')
+    p_sa.add_argument("--name", help="Short human label")
+    p_sa.add_argument("--target", choices=["main", "notify", "digest"], default="main")
+    p_sa.add_argument("--max-runs", type=int, default=None)
+
+    for act in ("pause", "resume", "delete"):
+        sp = sch_sub.add_parser(act, help=f"{act.title()} a schedule by ID prefix")
+        sp.add_argument("id")
+
+    p_wh = sub.add_parser("webhook-test", help="Send a signed test POST to local webhook server")
+    p_wh.add_argument("route", help="Route name under /hooks/<route>")
+    p_wh.add_argument("--body", default='{"event":"ping","title":"테스트 웹훅"}')
+
+    p_tg = sub.add_parser("telegram-test", help="Send a test message to configured Telegram chat")
+    p_tg.add_argument("message", nargs="?", default="⚡ agy-pulse 텔레그램 연결 테스트")
+
+    p_svc = sub.add_parser("service", help="Manage macOS launchd LaunchAgent")
+    svc_sub = p_svc.add_subparsers(dest="svc_cmd", required=True)
+    for act in ("install", "uninstall", "start", "stop", "restart", "status"):
+        svc_sub.add_parser(act)
+    p_logs = svc_sub.add_parser("logs")
+    p_logs.add_argument("-n", "--lines", type=int, default=60)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    _setup_logging(args.verbose)
+    cfg = _load_runtime_cfg(args)
+
+    if args.command == "init":
+        return _cmd_init(cfg)
+    if args.command == "run":
+        return _cmd_run(cfg)
+    if args.command == "status":
+        return _cmd_status(cfg)
+    if args.command == "doctor":
+        return _cmd_doctor(cfg, live=args.live)
+    if args.command == "ask":
+        return asyncio.run(_run_ask(cfg, args.prompt, args.lane, args.new))
+    if args.command == "schedule":
+        return _cmd_schedule(cfg, args)
+    if args.command == "webhook-test":
+        return _cmd_webhook_test(cfg, args.route, args.body)
+    if args.command == "telegram-test":
+        return _cmd_telegram_test(cfg, args.message)
+    if args.command == "service":
+        return _cmd_service(cfg, args)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

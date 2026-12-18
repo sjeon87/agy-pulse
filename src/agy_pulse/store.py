@@ -1,0 +1,369 @@
+"""SQLite persistence for cursors, schedules, sessions, digest buffer, and audit log."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import sqlite3
+import threading
+from typing import Any
+import uuid
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+@dataclass(slots=True)
+class ScheduleJob:
+    id: str
+    name: str
+    kind: str  # once | cron
+    expr: str  # ISO timestamp (once) or 5-field cron (cron)
+    tz: str
+    target: str  # main | notify | digest
+    prompt: str
+    next_run_at: str
+    enabled: bool = True
+    max_runs: int | None = None
+    run_count: int = 0
+    last_run_at: str | None = None
+    created_by: str = "user"
+    created_at: str = ""
+
+
+@dataclass(slots=True)
+class DigestItem:
+    id: int
+    source: str
+    kind: str
+    title: str
+    summary: str
+    urgency: str
+    created_at: str
+
+
+class PulseStore:
+    """Thread-safe SQLite store (WAL mode) for lightweight daemon state."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        try:
+            os.chmod(db_path, 0o600)
+        except OSError:
+            pass
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA synchronous=NORMAL;")
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS kv (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS schedules (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    expr TEXT NOT NULL,
+                    tz TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    next_run_at TEXT NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    max_runs INTEGER,
+                    run_count INTEGER NOT NULL DEFAULT 0,
+                    last_run_at TEXT,
+                    created_by TEXT NOT NULL DEFAULT 'user',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_schedules_due
+                    ON schedules(enabled, next_run_at);
+
+                CREATE TABLE IF NOT EXISTS digest_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    urgency TEXT NOT NULL DEFAULT 'low',
+                    flushed INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_digest_unflushed
+                    ON digest_items(flushed, id);
+
+                CREATE TABLE IF NOT EXISTS seen_keys (
+                    namespace TEXT NOT NULL,
+                    item_key TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (namespace, item_key)
+                );
+
+                CREATE TABLE IF NOT EXISTS audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    details_json TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts);
+                """
+            )
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    # --- KV ---
+    def get_kv(self, key: str, default: str | None = None) -> str | None:
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()
+            return str(row["value"]) if row else default
+
+    def set_kv(self, key: str, value: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO kv(key, value, updated_at) VALUES(?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+                """,
+                (key, value, _now_iso()),
+            )
+
+    def delete_kv(self, key: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM kv WHERE key = ?", (key,))
+
+    # --- Seen Keys (Calendar reminders, webhook IDs, etc.) ---
+    def is_seen(self, namespace: str, item_key: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM seen_keys WHERE namespace = ? AND item_key = ?",
+                (namespace, item_key),
+            ).fetchone()
+            return row is not None
+
+    def mark_seen(self, namespace: str, item_key: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO seen_keys(namespace, item_key, created_at) VALUES(?, ?, ?)",
+                (namespace, item_key, _now_iso()),
+            )
+
+    # --- Digest buffer ---
+    def add_digest_item(self, source: str, kind: str, title: str, summary: str, urgency: str = "low") -> int:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                """
+                INSERT INTO digest_items(source, kind, title, summary, urgency, flushed, created_at)
+                VALUES(?, ?, ?, ?, ?, 0, ?)
+                """,
+                (source, kind, title, summary, urgency, _now_iso()),
+            )
+            return int(cur.lastrowid or 0)
+
+    def pop_digest_items(self, limit: int = 50) -> list[DigestItem]:
+        with self._lock, self._conn:
+            rows = self._conn.execute(
+                """
+                SELECT id, source, kind, title, summary, urgency, created_at
+                FROM digest_items
+                WHERE flushed = 0
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            items = [
+                DigestItem(
+                    id=int(r["id"]),
+                    source=str(r["source"]),
+                    kind=str(r["kind"]),
+                    title=str(r["title"]),
+                    summary=str(r["summary"]),
+                    urgency=str(r["urgency"]),
+                    created_at=str(r["created_at"]),
+                )
+                for r in rows
+            ]
+            if items:
+                ids = [item.id for item in items]
+                placeholders = ",".join("?" for _ in ids)
+                self._conn.execute(f"UPDATE digest_items SET flushed = 1 WHERE id IN ({placeholders})", ids)
+            return items
+
+    def count_unflushed_digest(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*) AS c FROM digest_items WHERE flushed = 0").fetchone()
+            return int(row["c"]) if row else 0
+
+    # --- Schedules ---
+    def add_schedule(
+        self,
+        *,
+        name: str,
+        kind: str,
+        expr: str,
+        tz: str,
+        target: str,
+        prompt: str,
+        next_run_at: str,
+        max_runs: int | None = None,
+        created_by: str = "user",
+    ) -> ScheduleJob:
+        job_id = f"sch_{uuid.uuid4().hex[:8]}"
+        now = _now_iso()
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO schedules(
+                    id, name, kind, expr, tz, target, prompt, next_run_at,
+                    enabled, max_runs, run_count, last_run_at, created_by, created_at
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 0, NULL, ?, ?)
+                """,
+                (job_id, name, kind, expr, tz, target, prompt, next_run_at, max_runs, created_by, now),
+            )
+        return ScheduleJob(
+            id=job_id,
+            name=name,
+            kind=kind,
+            expr=expr,
+            tz=tz,
+            target=target,
+            prompt=prompt,
+            next_run_at=next_run_at,
+            enabled=True,
+            max_runs=max_runs,
+            run_count=0,
+            last_run_at=None,
+            created_by=created_by,
+            created_at=now,
+        )
+
+    def _row_to_job(self, r: sqlite3.Row) -> ScheduleJob:
+        return ScheduleJob(
+            id=str(r["id"]),
+            name=str(r["name"]),
+            kind=str(r["kind"]),
+            expr=str(r["expr"]),
+            tz=str(r["tz"]),
+            target=str(r["target"]),
+            prompt=str(r["prompt"]),
+            next_run_at=str(r["next_run_at"]),
+            enabled=bool(r["enabled"]),
+            max_runs=int(r["max_runs"]) if r["max_runs"] is not None else None,
+            run_count=int(r["run_count"]),
+            last_run_at=str(r["last_run_at"]) if r["last_run_at"] else None,
+            created_by=str(r["created_by"]),
+            created_at=str(r["created_at"]),
+        )
+
+    def list_schedules(self, include_disabled: bool = True) -> list[ScheduleJob]:
+        with self._lock:
+            sql = "SELECT * FROM schedules"
+            if not include_disabled:
+                sql += " WHERE enabled = 1"
+            sql += " ORDER BY next_run_at ASC"
+            return [self._row_to_job(r) for r in self._conn.execute(sql).fetchall()]
+
+    def find_schedule(self, id_prefix: str) -> ScheduleJob | None:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM schedules WHERE id LIKE ? ORDER BY created_at DESC LIMIT 2",
+                (f"{id_prefix}%",),
+            ).fetchall()
+            if len(rows) == 1:
+                return self._row_to_job(rows[0])
+            return None
+
+    def set_schedule_enabled(self, id_prefix: str, enabled: bool) -> ScheduleJob | None:
+        job = self.find_schedule(id_prefix)
+        if not job:
+            return None
+        with self._lock, self._conn:
+            self._conn.execute("UPDATE schedules SET enabled = ? WHERE id = ?", (1 if enabled else 0, job.id))
+        job.enabled = enabled
+        return job
+
+    def delete_schedule(self, id_prefix: str) -> ScheduleJob | None:
+        job = self.find_schedule(id_prefix)
+        if not job:
+            return None
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM schedules WHERE id = ?", (job.id,))
+        return job
+
+    def get_due_schedules(self, now_iso: str) -> list[ScheduleJob]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM schedules
+                WHERE enabled = 1 AND next_run_at <= ?
+                ORDER BY next_run_at ASC
+                """,
+                (now_iso,),
+            ).fetchall()
+            return [self._row_to_job(r) for r in rows]
+
+    def advance_schedule(
+        self,
+        job_id: str,
+        *,
+        run_count: int,
+        last_run_at: str,
+        next_run_at: str,
+        enabled: bool,
+    ) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                UPDATE schedules
+                SET run_count = ?, last_run_at = ?, next_run_at = ?, enabled = ?
+                WHERE id = ?
+                """,
+                (run_count, last_run_at, next_run_at, 1 if enabled else 0, job_id),
+            )
+
+    # --- Audit ---
+    def audit(self, category: str, source: str, summary: str, details: dict[str, Any] | None = None) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO audit_log(ts, category, source, summary, details_json)
+                VALUES(?, ?, ?, ?, ?)
+                """,
+                (_now_iso(), category, source, summary, json.dumps(details or {}, ensure_ascii=False)),
+            )
+
+    def recent_audits(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT ts, category, source, summary, details_json FROM audit_log ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                out.append(
+                    {
+                        "ts": str(r["ts"]),
+                        "category": str(r["category"]),
+                        "source": str(r["source"]),
+                        "summary": str(r["summary"]),
+                        "details": json.loads(str(r["details_json"])),
+                    }
+                )
+            return out
