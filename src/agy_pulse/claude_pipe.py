@@ -1,0 +1,221 @@
+"""Persistent Claude Code (`claude -p --input-format stream-json`) pipe worker."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from pathlib import Path
+import time
+from typing import Any
+
+from agy_pulse.agy_pipe import AgyPipeError, BasePipeWorker, StepCallback
+from agy_pulse.types import ActiveTurnContext, TurnResult, TurnUsage
+
+log = logging.getLogger(__name__)
+
+
+class ClaudePipeWorker(BasePipeWorker):
+    """Supervises one long-lived `claude` stream-json subprocess with PreToolUse hook gating."""
+
+    backend: str = "claude"
+
+    def build_argv(self, *, resume_conversation_id: str | None = None) -> list[str]:
+        binary = self._resolve_binary()
+        argv = [
+            binary,
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--settings",
+            str(self.settings_path),
+            "--permission-prompts",
+            "none",
+        ]
+        if self.model:
+            argv += ["--model", self.model]
+
+        if self.lane == "triage":
+            argv += [
+                "--tools",
+                "",
+                "--no-session-persistence",
+                "--permission-mode",
+                "plan",
+                "--effort",
+                "low",
+            ]
+        else:
+            perm_mode = "plan" if self.mode == "plan" else "default"
+            argv += ["--permission-mode", perm_mode]
+            if self.pipe_cfg.claude_effort:
+                argv += ["--effort", self.pipe_cfg.claude_effort]
+            if resume_conversation_id:
+                argv += ["--resume", resume_conversation_id]
+            for extra_dir in self.extra_dirs:
+                argv += ["--add-dir", str(Path(extra_dir).expanduser().resolve())]
+
+        argv += list(self.pipe_cfg.extra_args)
+        return argv
+
+    def build_env(self) -> dict[str, str]:
+        env = super().build_env()
+        # Prevent Claude Code nested-session refusal when launched from an existing Claude shell.
+        env.pop("CLAUDECODE", None)
+        return env
+
+    async def _run_turn_locked(
+        self,
+        prompt: str,
+        *,
+        turn_context: ActiveTurnContext,
+        timeout: float,
+        on_step: StepCallback | None,
+    ) -> TurnResult:
+        if not self.is_running:
+            await self.start(resume_conversation_id=self.conversation_id)
+
+        assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
+
+        self.active_turn = turn_context
+        self._watchdog_paused = False
+        self._watchdog_pause_started = None
+        self._watchdog_paused_total = 0.0
+        turn_start = time.monotonic()
+
+        msg = {
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": prompt,
+            },
+        }
+        payload_bytes = (json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8")
+
+        try:
+            self._proc.stdin.write(payload_bytes)
+            await self._proc.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            await self.stop()
+            raise AgyPipeError(f"[claude/{self.lane}] Pipe write failed: {exc}") from exc
+
+        tools_called: list[str] = []
+        last_step_input = self.last_step_input_tokens
+        assistant_texts: list[str] = []
+
+        try:
+            while True:
+                remaining = timeout - self._effective_elapsed(turn_start)
+                if remaining <= 0:
+                    await self.stop()
+                    raise AgyPipeError(f"[claude/{self.lane}] Turn timed out after {int(timeout)}s")
+
+                poll_slice = min(1.0, remaining) if self._watchdog_paused else min(5.0, remaining)
+                try:
+                    raw_line = await asyncio.wait_for(self._proc.stdout.readline(), timeout=poll_slice)
+                except asyncio.TimeoutError:
+                    continue
+
+                if not raw_line:
+                    rc = await self._proc.wait()
+                    tail = " | ".join(list(self._stderr_tail)[-5:])
+                    await self.stop()
+                    raise AgyPipeError(f"[claude/{self.lane}] claude pipe exited unexpectedly (rc={rc}): {tail}")
+
+                line_str = raw_line.decode("utf-8", errors="replace").strip()
+                if not line_str:
+                    continue
+                try:
+                    ev = json.loads(line_str)
+                except json.JSONDecodeError:
+                    log.warning("[claude/%s] Non-JSON stdout line: %s", self.lane, line_str[:200])
+                    continue
+
+                sess_id = str(ev.get("session_id") or "")
+                if sess_id and sess_id != self.conversation_id and self.lane != "triage":
+                    self.conversation_id = sess_id
+                    if self.on_conversation_id:
+                        self.on_conversation_id(sess_id)
+
+                ev_type = ev.get("type")
+                if ev_type == "assistant":
+                    message = ev.get("message") or {}
+                    content = message.get("content") or []
+                    if isinstance(content, list):
+                        for block in content:
+                            if not isinstance(block, dict):
+                                continue
+                            btype = block.get("type")
+                            if btype == "tool_use":
+                                tname = str(block.get("name") or "")
+                                if tname:
+                                    tools_called.append(tname)
+                            elif btype == "text":
+                                txt = str(block.get("text") or "")
+                                if txt:
+                                    assistant_texts.append(txt)
+                    usage = message.get("usage")
+                    if isinstance(usage, dict):
+                        step_in = (
+                            int(usage.get("input_tokens", 0) or 0)
+                            + int(usage.get("cache_read_input_tokens", 0) or 0)
+                            + int(usage.get("cache_creation_input_tokens", 0) or 0)
+                        )
+                        if step_in > 0:
+                            last_step_input = step_in
+                    if on_step is not None:
+                        try:
+                            await on_step(ev)
+                        except Exception as exc:
+                            log.debug("on_step callback error: %s", exc)
+
+                elif ev_type == "result":
+                    usage_raw = ev.get("usage") or {}
+                    in_tok = int(usage_raw.get("input_tokens", 0) or 0)
+                    cache_read = int(usage_raw.get("cache_read_input_tokens", 0) or 0)
+                    cache_create = int(usage_raw.get("cache_creation_input_tokens", 0) or 0)
+                    out_tok = int(usage_raw.get("output_tokens", 0) or 0)
+                    think_tok = int((usage_raw.get("output_tokens_details") or {}).get("thinking_tokens", 0) or 0)
+                    turn_total = in_tok + cache_read + cache_create + out_tok
+
+                    self.cumulative_usage = TurnUsage(
+                        input_tokens=self.cumulative_usage.input_tokens + in_tok + cache_create,
+                        output_tokens=self.cumulative_usage.output_tokens + out_tok,
+                        thinking_tokens=self.cumulative_usage.thinking_tokens + think_tok,
+                        cache_read_tokens=self.cumulative_usage.cache_read_tokens + cache_read,
+                        total_tokens=self.cumulative_usage.total_tokens + turn_total,
+                    )
+                    if last_step_input == 0 and (in_tok + cache_read + cache_create) > 0:
+                        last_step_input = in_tok + cache_read + cache_create
+                    self.last_step_input_tokens = last_step_input
+                    self.turns_in_session += 1
+
+                    is_error = bool(ev.get("is_error")) or str(ev.get("subtype") or "success") != "success"
+                    raw_result = str(ev.get("result") or "")
+                    response = raw_result if raw_result else "\n".join(assistant_texts).strip()
+                    status = "ERROR" if is_error else "SUCCESS"
+                    error = response if is_error else ""
+                    duration_s = float(ev.get("duration_ms", 0) or 0) / 1000.0
+
+                    turn_result = TurnResult(
+                        conversation_id=self.conversation_id or sess_id,
+                        status=status,
+                        response="" if is_error else response,
+                        error=error,
+                        duration_seconds=duration_s,
+                        num_turns=int(ev.get("num_turns") or self.turns_in_session),
+                        last_step_input_tokens=last_step_input,
+                        usage=self.cumulative_usage,
+                        tools_called=tools_called,
+                    )
+                    if status == "ERROR":
+                        await self.stop()
+                    return turn_result
+        finally:
+            self.active_turn = None
+            self._watchdog_paused = False
+            self._watchdog_pause_started = None
+            self._watchdog_paused_total = 0.0

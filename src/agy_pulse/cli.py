@@ -16,12 +16,12 @@ from urllib import request as urlrequest
 from zoneinfo import ZoneInfo
 
 from agy_pulse import __version__
-from agy_pulse.agy_pipe import AgyPipeWorker
-from agy_pulse.config import EXAMPLE_CONFIG_TOML, EXAMPLE_ENV, PulseConfig, default_home_dir, load_config
+from agy_pulse.config import EXAMPLE_CONFIG_TOML, EXAMPLE_ENV, SUPPORTED_BACKENDS, PulseConfig, default_home_dir, load_config
 from agy_pulse.daemon import PulseDaemon
 from agy_pulse.doctor import run_doctor
 from agy_pulse.env import load_dotenv_files
 from agy_pulse.hook_server import HookServer
+from agy_pulse.pipe_factory import create_pipe_worker
 from agy_pulse.policy import PolicyEngine
 from agy_pulse.sensors.cron import next_cron_time, parse_oneshot_time
 from agy_pulse.service import (
@@ -97,15 +97,20 @@ def _cmd_run(cfg: PulseConfig) -> int:
 def _cmd_status(cfg: PulseConfig) -> int:
     store = PulseStore(cfg.db_path)
     try:
-        conv_id = store.get_kv("agy:main:conversation_id") or "(none)"
+        main_be = cfg.agy.resolved_backend("main")
+        triage_be = cfg.agy.resolved_backend("triage")
+        conv_id = store.get_kv(cfg.conv_kv_key(main_be, "main")) or "(none)"
         kill = store.get_kv("daemon:kill_switch") == "1"
         scheds = store.list_schedules(include_disabled=False)
         digests = store.count_unflushed_digest()
         audits = store.recent_audits(limit=8)
+        main_model = cfg.agy.resolved_model("main", backend_override=main_be) or "default"
+        triage_model = cfg.agy.resolved_model("triage", backend_override=triage_be) or "default"
+        triage_desc = f"{triage_be}:{triage_model}" if cfg.agy.triage_enabled else "disabled"
         print(f"agy-pulse v{__version__}")
         print(f"Home        : {cfg.home_dir}")
         print(f"Workspace   : {cfg.resolved_workspace}")
-        print(f"Main model  : {cfg.agy.main_model} (triage={cfg.agy.triage_model if cfg.agy.triage_enabled else 'disabled'})")
+        print(f"Main pipe   : {main_be}:{main_model} (triage={triage_desc})")
         print(f"Policy mode : {cfg.policy.mode} | kill_switch={'ON' if kill else 'OFF'}")
         print(f"Saved conv  : {conv_id}")
         print(f"Schedules   : {len(scheds)} active | Digest buffer: {digests}")
@@ -129,8 +134,15 @@ def _cmd_doctor(cfg: PulseConfig, live: bool) -> int:
     return 1 if failed else 0
 
 
-async def _run_ask(cfg: PulseConfig, prompt: str, lane: str, fresh: bool) -> int:
-    main_ws, triage_ws, settings_path = ensure_workspaces(cfg)
+async def _run_ask(
+    cfg: PulseConfig,
+    prompt: str,
+    lane: str,
+    fresh: bool,
+    backend_override: str | None = None,
+    model_override: str | None = None,
+) -> int:
+    main_ws, triage_ws, _ = ensure_workspaces(cfg)
     store = PulseStore(cfg.db_path)
     policy = PolicyEngine(cfg.policy, home_dir=cfg.home_dir, workspace_dir=main_ws)
 
@@ -147,25 +159,24 @@ async def _run_ask(cfg: PulseConfig, prompt: str, lane: str, fresh: bool) -> int
         is_kill_switch=lambda: False,
     )
     ws = triage_ws if lane == "triage" else main_ws
-    model = cfg.agy.triage_model if lane == "triage" else cfg.agy.main_model
-    worker = AgyPipeWorker(
+    backend = (backend_override or cfg.agy.resolved_backend(lane)).strip().lower()
+    worker = create_pipe_worker(
+        cfg,
         lane=lane,
-        model=model,
         workspace_dir=ws,
-        settings_path=settings_path,
+        backend_override=backend,
+        model_override=model_override,
         socket_path=sock_path,
-        home_dir=cfg.home_dir,
-        pipe_cfg=cfg.agy,
-        sandbox=True if lane == "triage" else cfg.agy.sandbox,
-        mode="plan" if lane == "triage" else cfg.agy.mode,
+        approval_handler=hook_server.evaluate_and_approve,
     )
     await hook_server.start()
     try:
-        resume_id = None if (fresh or lane == "triage") else store.get_kv("agy:main:conversation_id")
+        conv_key = cfg.conv_kv_key(backend, "main")
+        resume_id = None if (fresh or lane == "triage") else store.get_kv(conv_key)
         await worker.start(resume_conversation_id=resume_id)
         res = await worker.send_turn(prompt, turn_context=active[lane])  # type: ignore[arg-type]
         if lane == "main" and res.conversation_id and not fresh:
-            store.set_kv("agy:main:conversation_id", res.conversation_id)
+            store.set_kv(conv_key, res.conversation_id)
         print(res.response.strip())
         if res.status != "SUCCESS":
             print(f"[status={res.status} error={res.error}]", file=sys.stderr)
@@ -328,9 +339,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc = sub.add_parser("doctor", help="Diagnose agy CLI, hooks, Telegram, and sensor readiness")
     p_doc.add_argument("--live", action="store_true", help="Perform live network checks (Telegram getMe)")
 
-    p_ask = sub.add_parser("ask", help="Send a single test turn through the agy pipe & hook gate")
+    p_ask = sub.add_parser("ask", help="Send a single test turn through the configured agent pipe & hook gate")
     p_ask.add_argument("prompt", help="Prompt text")
     p_ask.add_argument("--lane", choices=["main", "triage"], default="main")
+    p_ask.add_argument("--backend", choices=list(SUPPORTED_BACKENDS), default=None, help="Override backend (agy|claude|codex)")
+    p_ask.add_argument("--model", default=None, help="Override model slug")
     p_ask.add_argument("--new", action="store_true", help="Start a fresh conversation instead of resuming")
 
     p_sch = sub.add_parser("schedule", help="Manage persistent cron / one-shot schedules")
@@ -383,7 +396,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "doctor":
         return _cmd_doctor(cfg, live=args.live)
     if args.command == "ask":
-        return asyncio.run(_run_ask(cfg, args.prompt, args.lane, args.new))
+        return asyncio.run(_run_ask(cfg, args.prompt, args.lane, args.new, args.backend, args.model))
     if args.command == "schedule":
         return _cmd_schedule(cfg, args)
     if args.command == "webhook-test":

@@ -10,10 +10,11 @@ import signal
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from agy_pulse.agy_pipe import AgyPipeWorker
-from agy_pulse.config import PulseConfig
+from agy_pulse.agy_pipe import BasePipeWorker
+from agy_pulse.config import SUPPORTED_BACKENDS, PulseConfig
 from agy_pulse.env import ProcessLock
 from agy_pulse.hook_server import HookServer
+from agy_pulse.pipe_factory import create_pipe_worker
 from agy_pulse.policy import PolicyEngine
 from agy_pulse.router import EventRouter
 from agy_pulse.sensors.calendar import CalendarSensor
@@ -35,6 +36,7 @@ HELP_TEXT = """🤖 agy-pulse 원격 제어 명령
 • /new — 메인 agy 세션을 새 대화로 초기화
 • /rotate — memory/ 정리 후 새 세션으로 롤오버
 • /model [slug] — 메인 파이프 모델 조회 또는 즉시 변경
+• /backend [agy|claude|codex] — 메인 파이프 백엔드 조회 또는 즉시 전환
 • /triage [on|off] — 경량 트리아지 파이프 켜기/끄기
 • /schedule — 등록된 예약 작업 목록
 • /digest — 누적된 다이제스트 브리핑 즉시 실행
@@ -65,33 +67,6 @@ class PulseDaemon:
             attachments_dir=self.main_ws / "inbox" / "attachments",
         )
 
-        self.main_pipe = AgyPipeWorker(
-            lane="main",
-            model=cfg.agy.main_model,
-            workspace_dir=self.main_ws,
-            settings_path=self.settings_path,
-            socket_path=cfg.socket_path,
-            home_dir=cfg.home_dir,
-            pipe_cfg=cfg.agy,
-            hook_timeout_seconds=cfg.policy.hook_timeout_seconds,
-            extra_dirs=cfg.agy.extra_dirs,
-            on_conversation_id=self._persist_main_conv_id,
-        )
-        self.triage_pipe: AgyPipeWorker | None = None
-        if cfg.agy.triage_enabled:
-            self.triage_pipe = AgyPipeWorker(
-                lane="triage",
-                model=cfg.agy.triage_model,
-                workspace_dir=self.triage_ws,
-                settings_path=self.settings_path,
-                socket_path=cfg.socket_path,
-                home_dir=cfg.home_dir,
-                pipe_cfg=cfg.agy,
-                hook_timeout_seconds=15,
-                sandbox=True,
-                mode="plan",
-            )
-
         self.hook_server = HookServer(
             socket_path=cfg.socket_path,
             policy=self.policy,
@@ -103,6 +78,11 @@ class PulseDaemon:
             on_wait_start=self._on_wait_start,
             on_wait_end=self._on_wait_end,
         )
+
+        self.main_pipe: BasePipeWorker = self._build_pipe("main")
+        self.triage_pipe: BasePipeWorker | None = None
+        if cfg.agy.triage_enabled:
+            self.triage_pipe = self._build_pipe("triage")
 
         self.router = EventRouter(
             cfg=cfg,
@@ -119,11 +99,25 @@ class PulseDaemon:
             WebhookSensor(cfg.webhook),
         ]
 
-    def _persist_main_conv_id(self, conv_id: str) -> None:
+    def _build_pipe(self, lane: str, *, backend_override: str | None = None) -> BasePipeWorker:
+        backend = (backend_override or self.cfg.agy.resolved_backend(lane)).strip().lower()
+        ws = self.triage_ws if lane == "triage" else self.main_ws
+        on_conv = (lambda cid, be=backend: self._persist_main_conv_id(cid, be)) if lane == "main" else None
+        return create_pipe_worker(
+            self.cfg,
+            lane=lane,
+            workspace_dir=ws,
+            backend_override=backend,
+            on_conversation_id=on_conv,
+            approval_handler=self.hook_server.evaluate_and_approve,
+        )
+
+    def _persist_main_conv_id(self, conv_id: str, backend: str | None = None) -> None:
+        key = self.cfg.conv_kv_key(backend or self.main_pipe.backend, "main")
         if conv_id:
-            self.store.set_kv("agy:main:conversation_id", conv_id)
+            self.store.set_kv(key, conv_id)
         else:
-            self.store.delete_kv("agy:main:conversation_id")
+            self.store.delete_kv(key)
 
     def is_kill_switch(self) -> bool:
         return self.store.get_kv("daemon:kill_switch") == "1"
@@ -216,9 +210,31 @@ class PulseDaemon:
 
         if cmd == "/model":
             if not arg:
-                return f"현재 모델\n• main: `{self.main_pipe.model}`\n• triage: `{self.triage_pipe.model if self.triage_pipe else 'disabled'}`"
+                t_info = f"{self.triage_pipe.backend}:{self.triage_pipe.model or 'default'}" if self.triage_pipe else "disabled"
+                return f"현재 모델\n• main: `{self.main_pipe.backend}:{self.main_pipe.model or 'default'}`\n• triage: `{t_info}`"
             await self.main_pipe.switch_model(arg)
-            return f"🎛 메인 파이프 모델을 `{arg}`로 전환했습니다 (기존 대화 유지)."
+            return f"🎛 메인 파이프({self.main_pipe.backend}) 모델을 `{arg}`로 전환했습니다 (기존 대화 유지)."
+
+        if cmd == "/backend":
+            if not arg:
+                t_be = self.triage_pipe.backend if self.triage_pipe else "disabled"
+                return f"현재 백엔드\n• main: `{self.main_pipe.backend}` (model={self.main_pipe.model or 'default'})\n• triage: `{t_be}`\n전환: `/backend agy|claude|codex`"
+            target = arg.strip().lower()
+            if target not in SUPPORTED_BACKENDS:
+                return f"지원하지 않는 백엔드입니다: `{arg}` (가능: {', '.join(SUPPORTED_BACKENDS)})"
+            old_pipe = self.main_pipe
+            was_running = old_pipe.is_running
+            await old_pipe.stop()
+            new_pipe = self._build_pipe("main", backend_override=target)
+            saved_conv = self.store.get_kv(self.cfg.conv_kv_key(target, "main"))
+            if saved_conv:
+                new_pipe.conversation_id = saved_conv
+            if was_running:
+                await new_pipe.start(resume_conversation_id=saved_conv)
+            self.main_pipe = new_pipe
+            self.router.main_pipe = new_pipe
+            self.store.audit("daemon.backend", "telegram", f"Switched main backend to {target}")
+            return f"🔌 메인 파이프 백엔드를 `{target}`(model={new_pipe.model or 'default'})로 전환했습니다."
 
         if cmd == "/triage":
             low = arg.lower()
@@ -275,11 +291,11 @@ class PulseDaemon:
         lines = [
             f"⚡ agy-pulse 상태 (가동 {h}h {m}m {s}s)",
             f"• 킬 스위치: {'🛑 ON' if self.is_kill_switch() else '🟢 OFF'} | 정책: {self.cfg.policy.mode}",
-            f"• Main 파이프: {'실행중' if ms['running'] else '대기'} (model={ms['model']}, turns={ms['turns_in_session']}, cache_read={ms['cumulative_cache_read_tokens']:,}, conv={(ms['conversation_id'] or '-')[:8]})",
+            f"• Main 파이프: {'실행중' if ms['running'] else '대기'} ({ms['backend']}/{ms['model']}, turns={ms['turns_in_session']}, cache_read={ms['cumulative_cache_read_tokens']:,}, conv={(ms['conversation_id'] or '-')[:8]})",
         ]
         if ts:
             lines.append(
-                f"• Triage 파이프: {'ON' if self.router.triage_enabled else 'OFF'} (model={ts['model']}, turns={ts['turns_in_session']})"
+                f"• Triage 파이프: {'ON' if self.router.triage_enabled else 'OFF'} ({ts['backend']}/{ts['model']}, turns={ts['turns_in_session']})"
             )
         lines.append(f"• 대기 큐: {self._queue.qsize()} | 승인 대기: {pending} | 다이제스트 버퍼: {digests} | 활성 예약: {scheds}")
         return "\n".join(lines)
@@ -312,7 +328,7 @@ class PulseDaemon:
 
             await self.hook_server.start()
 
-            saved_conv = self.store.get_kv("agy:main:conversation_id")
+            saved_conv = self.store.get_kv(self.cfg.conv_kv_key(self.main_pipe.backend, "main"))
             await self.main_pipe.start(resume_conversation_id=saved_conv)
             if self.triage_pipe is not None:
                 await self.triage_pipe.start()

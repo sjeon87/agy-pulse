@@ -10,8 +10,9 @@ import time
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from agy_pulse.agy_pipe import AgyPipeError, AgyPipeWorker
+from agy_pulse.agy_pipe import AgyPipeError, BasePipeWorker
 from agy_pulse.config import PulseConfig
+from agy_pulse.security import redact_secrets
 from agy_pulse.store import DigestItem, PulseStore
 from agy_pulse.telegram import TelegramClient
 from agy_pulse.types import (
@@ -172,8 +173,8 @@ class EventRouter:
         cfg: PulseConfig,
         store: PulseStore,
         telegram: TelegramClient,
-        main_pipe: AgyPipeWorker,
-        triage_pipe: AgyPipeWorker | None,
+        main_pipe: BasePipeWorker,
+        triage_pipe: BasePipeWorker | None,
     ) -> None:
         self.cfg = cfg
         self.store = store
@@ -322,16 +323,19 @@ class EventRouter:
 
         sent: str | None = None
         if not is_silent_response(res.response):
+            safe_resp, redacted_labels = redact_secrets(res.response)
+            if redacted_labels:
+                self.store.audit("output.redacted", ev.source, f"Redacted {', '.join(redacted_labels)}", {"labels": redacted_labels})
             # Quiet hours only suppress proactive non-critical alerts, never direct Telegram replies
             if ev.source != "telegram" and is_quiet_hours(self.cfg) and ev.priority < Priority.CRITICAL:
-                self.store.add_digest_item(ev.source, ev.kind, ev.title, res.response[:500], urgency="normal")
+                self.store.add_digest_item(ev.source, ev.kind, ev.title, safe_resp[:500], urgency="normal")
             else:
                 await self.telegram.send_message(
-                    res.response,
+                    safe_resp,
                     chat_id=ev.reply_chat_id,
                     reply_to_message_id=ev.reply_to_message_id,
                 )
-                sent = res.response
+                sent = safe_resp
 
         await self._maybe_rollover_main()
         return sent
@@ -352,8 +356,9 @@ class EventRouter:
         )
         res = await self.main_pipe.send_turn(prompt, turn_context=ctx)
         if res.status == "SUCCESS" and not is_silent_response(res.response):
-            await self.telegram.send_message(res.response, chat_id=reply_chat_id)
-            return res.response
+            safe_resp, _ = redact_secrets(res.response)
+            await self.telegram.send_message(safe_resp, chat_id=reply_chat_id)
+            return safe_resp
         return None
 
     async def flush_and_rotate_main(self) -> None:

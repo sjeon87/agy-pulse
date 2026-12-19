@@ -8,10 +8,11 @@ An always-on, proactive personal agent built on a **Thin Sensor/Router Daemon + 
 
 Your signed-in **Google Antigravity CLI (`agy`)** directly owns all tools, skills, MCP servers, and memory (`workspace/memory/*.md`). The thin front-end daemon (`agy-pulse`) handles only what an idle CLI cannot do on its own: **sensor ingestion, 2-stage triage, persistent pipe supervision, Telegram UX, and live `PreToolUse` approval gating**.
 
+- **Multi-backend CLI support (`agy` / `claude` / `codex`)**: Run on Google Antigravity CLI (`agy`), Claude Code (`claude`), or OpenAI Codex CLI (`codex`) — or mix backends per lane (e.g. `main_backend = "claude"`, `triage_backend = "agy"`).
 - **Zero runtime dependencies**: Built purely on the Python 3.11+ standard library.
-- **Uses your `agy` CLI subscription**: No separate API key billing required — reuses your existing signed-in `agy` account.
-- **No cold start & high cache hit rate**: Keeps a warm `agy --input-format stream-json --output-format stream-json` process alive and automatically resumes `--conversation <id>` across restarts.
-- **Mid-turn Telegram tool approvals**: `.agents/hooks.json` (`PreToolUse`) talks to the daemon over a `0600` Unix domain socket, sending inline Telegram buttons (`✅ Approve` / `❌ Reject`) without breaking the agent's active turn.
+- **Uses your signed-in CLI subscription**: No separate API key billing required — reuses your existing `agy`, `claude`, or `codex` login.
+- **No cold start & high cache hit rate**: Keeps a warm persistent subprocess (`agy`/`claude` `stream-json` or `codex app-server` JSON-RPC) and automatically resumes per-backend sessions across restarts.
+- **Mid-turn Telegram tool approvals**: `PreToolUse` hooks (`agy`/`.agents/hooks.json`, `claude`/`--settings`, `codex`/`.codex/hooks.json`) and native Codex `app-server` approval RPCs bridge to the daemon over a `0600` Unix socket / in-process policy gate, sending inline Telegram buttons (`✅ Approve` / `❌ Reject`) without breaking the active turn.
 
 ## Architecture
 
@@ -86,6 +87,29 @@ uv run agy-pulse init
    uv run agy-pulse run
    ```
 
+## Switching Backends (`agy` / `claude` / `codex`)
+
+Edit `~/.agy-pulse/config.toml` under `[agy]` (or `[agent]`):
+
+```toml
+[agy]
+backend = "claude"            # agy | claude | codex
+# Optional per-lane mix & match:
+# main_backend = "codex"
+# triage_backend = "claude"
+```
+
+- **Antigravity (`agy`)**: Uses `agy --input-format stream-json` + `.agents/hooks.json` + `.agents/rules/pulse-memory.md` (`@[...]` auto-loaded memory).
+- **Claude Code (`claude`)**: Uses `claude -p --input-format stream-json --output-format stream-json --permission-prompts none` + `--settings` `PreToolUse` hook + `CLAUDE.md` (`@memory/MEMORY.md` & `@memory/ACTIVE.md` imports). Sign in first with `claude auth login` (or `ANTHROPIC_API_KEY`).
+- **OpenAI Codex (`codex`)**: Uses persistent `codex app-server` (JSON-RPC 2.0) with native mid-turn `requestApproval` bridged directly into the hybrid `PolicyEngine` + Telegram inline buttons, `.codex/hooks.json` defense-in-depth, and automatic `MEMORY.md`/`ACTIVE.md` injection via `developerInstructions`. Sign in first with `codex login` (or `OPENAI_API_KEY`).
+
+You can also test a backend one-shot from the CLI or hot-switch live in Telegram:
+
+```bash
+uv run agy-pulse ask --backend claude "Check workspace memory"
+uv run agy-pulse ask --backend codex "Check workspace memory"
+```
+
 ## Always-On Background Service (macOS `launchd`)
 
 ```bash
@@ -120,6 +144,7 @@ Handled immediately by the daemon without waiting on an active `agy` turn:
 - `/new`: Reset the main `agy` pipe to a fresh conversation
 - `/rotate`: Ask `agy` to flush key context into `memory/`, then rotate to a fresh conversation
 - `/model [slug]`: Inspect or hot-switch the main pipe model while keeping the current conversation (e.g. `/model gemini-4-neon-medium`)
+- `/backend [agy|claude|codex]`: Inspect or hot-switch the main pipe backend live (preserves each backend's own conversation ID)
 - `/triage [on|off]`: Toggle the lightweight triage pipe live
 - `/schedule`: List active scheduled jobs
 - `/digest`: Immediately run a briefing over buffered digest items

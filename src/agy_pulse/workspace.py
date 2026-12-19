@@ -9,7 +9,12 @@ import subprocess
 import sys
 
 from agy_pulse.config import PulseConfig
-from agy_pulse.hook_scripts import POST_TOOL_HOOK_SCRIPT, PRE_TOOL_HOOK_SCRIPT
+from agy_pulse.hook_scripts import (
+    CLAUDE_PRE_TOOL_HOOK_SCRIPT,
+    CODEX_PRE_TOOL_HOOK_SCRIPT,
+    POST_TOOL_HOOK_SCRIPT,
+    PRE_TOOL_HOOK_SCRIPT,
+)
 
 MAIN_AGENTS_MD = """# Agy Pulse — Proactive Personal Agent Workspace
 
@@ -87,6 +92,34 @@ description: "agy-pulse 장기 메모리(MEMORY.md) 및 진행 중 안건(ACTIVE
 @[Active Threads](../../memory/ACTIVE.md)
 """
 
+MAIN_CLAUDE_MD = """@AGENTS.md
+
+## 자동 로드 메모리
+@memory/MEMORY.md
+@memory/ACTIVE.md
+"""
+
+
+def load_workspace_memory_text(workspace_dir: Path, max_bytes: int = 24_000) -> str:
+    """Read memory/MEMORY.md and memory/ACTIVE.md for backends without native @[] rule includes."""
+    parts: list[str] = []
+    for label, rel in (("Durable Memory", "memory/MEMORY.md"), ("Active Threads", "memory/ACTIVE.md")):
+        p = workspace_dir / rel
+        if p.is_file():
+            try:
+                text = p.read_text(encoding="utf-8").strip()
+            except OSError:
+                continue
+            if text:
+                parts.append(f"## {label} ({rel})\n\n{text}")
+    combined = "\n\n".join(parts)
+    if not combined:
+        return ""
+    encoded = combined.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return combined
+    return encoded[:max_bytes].decode("utf-8", errors="ignore").rstrip() + "\n\n...(truncated)"
+
 
 def _ensure_git_repo(directory: Path) -> None:
     if (directory / ".git").exists():
@@ -154,6 +187,71 @@ def _install_hooks(directory: Path, *, hook_timeout: int, include_post_tool: boo
     )
 
 
+def _install_claude_hooks(directory: Path, *, settings_path: Path, hook_timeout: int) -> None:
+    hooks_dir = directory / ".claude" / "hooks"
+    hooks_dir.mkdir(parents=True, exist_ok=True)
+    pre_script = hooks_dir / "pre_tool.py"
+    pre_script.write_text(CLAUDE_PRE_TOOL_HOOK_SCRIPT, encoding="utf-8")
+    os.chmod(pre_script, 0o700)
+
+    claude_settings = {
+        "hooks": {
+            "PreToolUse": [
+                {
+                    "matcher": ".*",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f'"{sys.executable}" "{pre_script}"',
+                            "timeout": hook_timeout,
+                        }
+                    ],
+                }
+            ]
+        }
+    }
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    settings_path.write_text(
+        json.dumps(claude_settings, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    try:
+        os.chmod(settings_path, 0o600)
+    except OSError:
+        pass
+
+
+def _install_codex_hooks(directory: Path) -> None:
+    codex_dir = directory / ".codex"
+    hooks_dir = codex_dir / "hooks"
+    hooks_dir.mkdir(parents=True, exist_ok=True)
+    pre_script = hooks_dir / "pre_tool.py"
+    pre_script.write_text(CODEX_PRE_TOOL_HOOK_SCRIPT, encoding="utf-8")
+    os.chmod(pre_script, 0o700)
+
+    hooks_config = {
+        "description": "agy-pulse fail-closed PreToolUse gate for Codex CLI",
+        "hooks": {
+            "PreToolUse": [
+                {
+                    "matcher": ".*",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f'"{sys.executable}" "{pre_script}"',
+                            "statusMessage": "agy-pulse policy check...",
+                        }
+                    ],
+                }
+            ]
+        },
+    }
+    (codex_dir / "hooks.json").write_text(
+        json.dumps(hooks_config, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+
 def ensure_workspaces(cfg: PulseConfig) -> tuple[Path, Path, Path]:
     """Create/refresh main workspace, triage workspace, and agy runtime settings JSON."""
     cfg.home_dir.mkdir(parents=True, exist_ok=True)
@@ -172,6 +270,8 @@ def ensure_workspaces(cfg: PulseConfig) -> tuple[Path, Path, Path]:
 
     if not (main_ws / "AGENTS.md").exists():
         (main_ws / "AGENTS.md").write_text(MAIN_AGENTS_MD, encoding="utf-8")
+    if not (main_ws / "CLAUDE.md").exists():
+        (main_ws / "CLAUDE.md").write_text(MAIN_CLAUDE_MD, encoding="utf-8")
     if not (main_ws / "memory" / "MEMORY.md").exists():
         (main_ws / "memory" / "MEMORY.md").write_text(INITIAL_MEMORY_MD, encoding="utf-8")
     if not (main_ws / "memory" / "ACTIVE.md").exists():
@@ -185,13 +285,22 @@ def ensure_workspaces(cfg: PulseConfig) -> tuple[Path, Path, Path]:
 
     _ensure_git_repo(main_ws)
     _install_hooks(main_ws, hook_timeout=cfg.policy.hook_timeout_seconds, include_post_tool=True)
+    _install_claude_hooks(
+        main_ws,
+        settings_path=cfg.claude_settings_path("main"),
+        hook_timeout=cfg.policy.hook_timeout_seconds,
+    )
+    _install_codex_hooks(main_ws)
 
     # 2. Triage workspace (isolated, strictly tool-free)
     triage_ws = (cfg.home_dir / "run" / "triage_workspace").resolve()
     triage_ws.mkdir(parents=True, exist_ok=True)
     (triage_ws / "AGENTS.md").write_text(TRIAGE_AGENTS_MD, encoding="utf-8")
+    (triage_ws / "CLAUDE.md").write_text(TRIAGE_AGENTS_MD, encoding="utf-8")
     _ensure_git_repo(triage_ws)
     _install_hooks(triage_ws, hook_timeout=15, include_post_tool=False)
+    _install_claude_hooks(triage_ws, settings_path=cfg.claude_settings_path("triage"), hook_timeout=15)
+    _install_codex_hooks(triage_ws)
 
     # 3. Runtime settings JSON passed via --settings (never mutates global settings.json)
     trusted = [str(main_ws), str(triage_ws)]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import shutil
@@ -31,6 +32,45 @@ def _mode_ok(path: Path, expected: int) -> bool:
         return False
 
 
+def _check_backend(cfg: PulseConfig, backend: str, lane: str) -> CheckResult:
+    raw_bin = cfg.agy.resolved_binary(lane, backend_override=backend)
+    resolved = shutil.which(raw_bin)
+    name = f"{backend}-cli"
+    if not resolved:
+        return CheckResult(name, False, f"Binary {raw_bin!r} not found in PATH")
+
+    ver = subprocess.run([resolved, "--version"], text=True, capture_output=True, check=False)
+    ver_str = (ver.stdout or ver.stderr).strip().splitlines()[0] if (ver.stdout or ver.stderr).strip() else "?"
+
+    if backend == "agy":
+        auth = subprocess.run([resolved, "login", "--status"], text=True, capture_output=True, check=False)
+        ok = auth.returncode == 0
+        return CheckResult(name, ok, f"{resolved} {ver_str} | auth={'OK' if ok else 'NOT SIGNED IN'}")
+
+    if backend == "claude":
+        auth = subprocess.run([resolved, "auth", "status"], text=True, capture_output=True, check=False)
+        logged_in = False
+        try:
+            data = json.loads(auth.stdout or "{}")
+            logged_in = bool(data.get("loggedIn"))
+        except json.JSONDecodeError:
+            logged_in = auth.returncode == 0
+        has_key = bool(os.environ.get("ANTHROPIC_API_KEY"))
+        ok = logged_in or has_key
+        status = "OK" if logged_in else ("API_KEY" if has_key else "NOT SIGNED IN (`claude auth login`)")
+        return CheckResult(name, ok, f"{resolved} {ver_str} | auth={status}")
+
+    if backend == "codex":
+        auth = subprocess.run([resolved, "login", "status"], text=True, capture_output=True, check=False)
+        logged_in = auth.returncode == 0
+        has_key = bool(os.environ.get("OPENAI_API_KEY"))
+        ok = logged_in or has_key
+        status = (auth.stdout.strip() or "OK") if logged_in else ("API_KEY" if has_key else "NOT SIGNED IN (`codex login`)")
+        return CheckResult(name, ok, f"{resolved} {ver_str} | auth={status}")
+
+    return CheckResult(name, False, f"Unknown backend {backend!r}")
+
+
 def run_doctor(cfg: PulseConfig, *, live: bool = False) -> list[CheckResult]:
     results: list[CheckResult] = []
 
@@ -38,20 +78,15 @@ def run_doctor(cfg: PulseConfig, *, live: bool = False) -> list[CheckResult]:
     py_ok = sys.version_info >= (3, 11)
     results.append(CheckResult("python", py_ok, f"{sys.version.split()[0]} (>=3.11 required)"))
 
-    # 2. agy binary & login
-    agy_bin = shutil.which(cfg.agy.binary)
-    if not agy_bin:
-        results.append(CheckResult("agy-cli", False, f"Binary {cfg.agy.binary!r} not found in PATH"))
-    else:
-        ver = subprocess.run([agy_bin, "--version"], text=True, capture_output=True, check=False)
-        auth = subprocess.run([agy_bin, "login", "--status"], text=True, capture_output=True, check=False)
-        results.append(
-            CheckResult(
-                "agy-cli",
-                auth.returncode == 0,
-                f"{agy_bin} v{ver.stdout.strip() or '?'} | auth={'OK' if auth.returncode == 0 else 'NOT SIGNED IN'}",
-            )
-        )
+    # 2. Configured agent backend CLI(s) & auth
+    main_be = cfg.agy.resolved_backend("main")
+    checked_backends: list[tuple[str, str]] = [(main_be, "main")]
+    if cfg.agy.triage_enabled:
+        triage_be = cfg.agy.resolved_backend("triage")
+        if triage_be != main_be:
+            checked_backends.append((triage_be, "triage"))
+    for be, lane in checked_backends:
+        results.append(_check_backend(cfg, be, lane))
 
     # 3. Home & permissions
     env_file = cfg.home_dir / ".env"
@@ -69,13 +104,28 @@ def run_doctor(cfg: PulseConfig, *, live: bool = False) -> list[CheckResult]:
         results.append(CheckResult("dotenv-perms", True, f"{env_file} not created yet", warn=True))
 
     # 4. Workspace hooks
-    hooks_json = cfg.resolved_workspace / ".agents" / "hooks.json"
-    git_dir = cfg.resolved_workspace / ".git"
+    ws = cfg.resolved_workspace
+    git_dir = ws / ".git"
+    active_backends = {b for b, _ in checked_backends}
+    hook_parts: list[str] = []
+    ws_ok = git_dir.exists()
+    if "agy" in active_backends:
+        agy_ok = (ws / ".agents" / "hooks.json").is_file()
+        ws_ok = ws_ok and agy_ok
+        hook_parts.append(f"agy={'ok' if agy_ok else 'missing'}")
+    if "claude" in active_backends:
+        cl_ok = (ws / "CLAUDE.md").is_file() and cfg.claude_settings_path("main").is_file()
+        ws_ok = ws_ok and cl_ok
+        hook_parts.append(f"claude={'ok' if cl_ok else 'missing'}")
+    if "codex" in active_backends:
+        cx_ok = (ws / "AGENTS.md").is_file() and (ws / ".codex" / "hooks.json").is_file()
+        ws_ok = ws_ok and cx_ok
+        hook_parts.append(f"codex={'ok' if cx_ok else 'missing'}")
     results.append(
         CheckResult(
             "workspace",
-            hooks_json.is_file() and git_dir.exists(),
-            f"{cfg.resolved_workspace} (hooks={'ok' if hooks_json.is_file() else 'missing'}, git={'ok' if git_dir.exists() else 'missing'})",
+            ws_ok,
+            f"{ws} ({', '.join(hook_parts)}, git={'ok' if git_dir.exists() else 'missing'})",
         )
     )
 

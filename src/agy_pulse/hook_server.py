@@ -137,15 +137,14 @@ class HookServer:
             except Exception:
                 pass
 
-    async def _handle_pre_tool(self, lane: str, payload: dict[str, Any]) -> dict[str, Any]:
-        tool_call = payload.get("toolCall") or {}
-        tool_name = str(tool_call.get("name") or "")
-        tool_args = tool_call.get("args") or {}
-        if not isinstance(tool_args, dict):
-            tool_args = {}
-        cwd_raw = payload.get("cwd")
-        cwd = Path(cwd_raw) if isinstance(cwd_raw, str) and cwd_raw else None
-
+    async def evaluate_and_approve(
+        self,
+        lane: str,
+        tool_name: str,
+        tool_args: dict[str, Any],
+        cwd: Path | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate a tool call via PolicyEngine and, if needed, gate on interactive Telegram approval."""
         turn = self.get_active_turn(lane)
         decision = self.policy.evaluate(
             lane=lane,
@@ -164,7 +163,7 @@ class HookServer:
             self.store.audit("tool.deny", lane, decision.summary, {"reason": decision.reason})
             return {"decision": "deny", "reason": decision.reason}
 
-        # Interactive approval via Telegram (blocks PreToolUse hook cleanly until resolved).
+        # Interactive approval via Telegram (blocks caller cleanly until resolved).
         if self.on_approval_request is None:
             self.store.audit("tool.deny", lane, decision.summary, {"reason": "No approval channel configured"})
             return {"decision": "deny", "reason": "No interactive approval channel configured"}
@@ -209,6 +208,21 @@ class HookServer:
 
         self.store.audit("tool.rejected", lane, req.summary, {"id": req.id, "reason": reason})
         return {"decision": "deny", "reason": reason}
+
+    async def _handle_pre_tool(self, lane: str, payload: dict[str, Any]) -> dict[str, Any]:
+        # Support Antigravity (`toolCall: {name, args}`) as well as Claude Code / Codex (`tool_name`, `tool_input`).
+        tool_call = payload.get("toolCall")
+        if isinstance(tool_call, dict) and tool_call:
+            tool_name = str(tool_call.get("name") or "")
+            tool_args = tool_call.get("args") or {}
+        else:
+            tool_name = str(payload.get("tool_name") or payload.get("toolName") or "")
+            tool_args = payload.get("tool_input") or payload.get("toolInput") or {}
+        if not isinstance(tool_args, dict):
+            tool_args = {}
+        cwd_raw = payload.get("cwd")
+        cwd = Path(cwd_raw) if isinstance(cwd_raw, str) and cwd_raw else None
+        return await self.evaluate_and_approve(lane=lane, tool_name=tool_name, tool_args=tool_args, cwd=cwd)
 
     def _handle_post_tool(self, payload: dict[str, Any]) -> dict[str, Any]:
         result = payload.get("result")

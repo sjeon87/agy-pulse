@@ -18,15 +18,30 @@ def default_home_dir() -> Path:
     return (Path.home() / ".agy-pulse").resolve()
 
 
+SUPPORTED_BACKENDS: tuple[str, ...] = ("agy", "claude", "codex")
+_STOCK_BINARIES: frozenset[str] = frozenset(SUPPORTED_BACKENDS)
+DEFAULT_AGY_MAIN_MODEL = "gemini-4-hydrogen-medium"
+DEFAULT_AGY_TRIAGE_MODEL = "gemini-4-hydrogen-low"
+DEFAULT_CLAUDE_MAIN_MODEL = "sonnet"
+DEFAULT_CLAUDE_TRIAGE_MODEL = "haiku"
+
+
 @dataclass
 class AgyPipeConfig:
+    backend: str = "agy"  # agy | claude | codex
+    main_backend: str = ""  # optional per-lane override
+    triage_backend: str = ""  # optional per-lane override
     binary: str = "agy"
-    main_model: str = "gemini-4-hydrogen-medium"
-    triage_model: str = "gemini-4-hydrogen-low"
+    main_binary: str = ""
+    triage_binary: str = ""
+    main_model: str = DEFAULT_AGY_MAIN_MODEL
+    triage_model: str = DEFAULT_AGY_TRIAGE_MODEL
     triage_enabled: bool = True
     mode: str = "auto"  # accept-edits | auto | plan
-    sandbox: bool = False  # False by default so agy skills (himalaya, calendar) can reach network; PreToolUse gates safety
-    use_shared_server: bool = False  # True -> pass --server; False -> pass --no-server for isolated stability
+    sandbox: bool = False  # False by default so skills (himalaya, calendar) can reach network; PreToolUse/approval gates safety
+    use_shared_server: bool = False  # True -> pass --server; False -> pass --no-server for isolated stability (agy only)
+    claude_effort: str = ""  # optional: low | medium | high | xhigh | max
+    codex_effort: str = ""  # optional: low | medium | high
     turn_timeout_seconds: float = 600.0
     triage_timeout_seconds: float = 60.0
     rollover_input_tokens: int = 120_000
@@ -34,6 +49,39 @@ class AgyPipeConfig:
     triage_max_turns: int = 30
     extra_dirs: list[str] = field(default_factory=list)
     extra_args: list[str] = field(default_factory=list)
+
+    def resolved_backend(self, lane: str = "main") -> str:
+        raw = (self.triage_backend if lane == "triage" else self.main_backend) or self.backend or "agy"
+        norm = raw.strip().lower()
+        if norm not in SUPPORTED_BACKENDS:
+            raise ValueError(f"Unsupported backend {raw!r}; expected one of {SUPPORTED_BACKENDS}")
+        return norm
+
+    def resolved_binary(self, lane: str = "main", backend_override: str | None = None) -> str:
+        backend = (backend_override or self.resolved_backend(lane)).strip().lower()
+        lane_bin = (self.triage_binary if lane == "triage" else self.main_binary).strip()
+        if lane_bin:
+            return lane_bin
+        base_bin = (self.binary or "").strip()
+        if base_bin and (base_bin not in _STOCK_BINARIES or base_bin == backend):
+            return base_bin
+        return backend
+
+    def resolved_model(self, lane: str = "main", backend_override: str | None = None) -> str:
+        backend = (backend_override or self.resolved_backend(lane)).strip().lower()
+        raw = (self.triage_model if lane == "triage" else self.main_model).strip()
+        if backend == "agy":
+            return raw or (DEFAULT_AGY_TRIAGE_MODEL if lane == "triage" else DEFAULT_AGY_MAIN_MODEL)
+        # If the user switched backend without changing the stock agy default models, fall back cleanly.
+        if backend == "claude":
+            if not raw or raw in (DEFAULT_AGY_MAIN_MODEL, DEFAULT_AGY_TRIAGE_MODEL):
+                return DEFAULT_CLAUDE_TRIAGE_MODEL if lane == "triage" else DEFAULT_CLAUDE_MAIN_MODEL
+            return raw
+        if backend == "codex":
+            if not raw or raw in (DEFAULT_AGY_MAIN_MODEL, DEFAULT_AGY_TRIAGE_MODEL):
+                return ""
+            return raw
+        return raw
 
 
 @dataclass
@@ -206,6 +254,14 @@ class PulseConfig:
     def runtime_settings_path(self) -> Path:
         return (self.home_dir / "run" / "agy_settings.json").resolve()
 
+    def claude_settings_path(self, lane: str = "main") -> Path:
+        safe = "triage" if lane == "triage" else "main"
+        return (self.home_dir / "run" / f"claude_{safe}_settings.json").resolve()
+
+    def conv_kv_key(self, backend: str | None = None, lane: str = "main") -> str:
+        be = (backend or self.agy.resolved_backend(lane)).strip().lower()
+        return f"{be}:{lane}:conversation_id"
+
 
 def _merge_dataclass(obj: Any, data: dict[str, Any]) -> None:
     for key, value in data.items():
@@ -224,6 +280,8 @@ def load_config(config_path: Path | None = None, home_dir: Path | None = None) -
     if "workspace_dir" in raw and raw["workspace_dir"]:
         cfg.workspace_dir = Path(str(raw["workspace_dir"])).expanduser().resolve()
 
+    if isinstance(raw.get("agent"), dict):
+        _merge_dataclass(cfg.agy, raw["agent"])
     if isinstance(raw.get("agy"), dict):
         _merge_dataclass(cfg.agy, raw["agy"])
     if isinstance(raw.get("policy"), dict):
@@ -271,13 +329,18 @@ EXAMPLE_CONFIG_TOML = """# agy-pulse 설정 파일 (~/.agy-pulse/config.toml)
 # workspace_dir = "~/.agy-pulse/workspace"
 
 [agy]
-binary = "agy"
-main_model = "gemini-4-hydrogen-medium"
-triage_model = "gemini-4-hydrogen-low"
+backend = "agy"                 # agy | claude | codex (또는 [agent] 섹션도 동일 지원)
+# main_backend = "claude"       # 메인 파이프만 별도 백엔드 지정 가능 (혼합 운영)
+# triage_backend = "agy"        # 트리아지 파이프만 별도 백엔드 지정 가능
+binary = "agy"                  # 커스텀 바이너리 경로가 필요할 때만 수정
+main_model = "gemini-4-hydrogen-medium"   # claude 예: "sonnet" / codex 예: "" (계정 기본) 또는 "gpt-5.4"
+triage_model = "gemini-4-hydrogen-low"    # claude 예: "haiku"  / codex 예: ""
 triage_enabled = true
 mode = "auto"                   # auto | accept-edits | plan
 sandbox = false                 # true 시 네트워크 CLI(himalaya/calendar 등)가 차단될 수 있음
-use_shared_server = false       # true 시 `agy server start` 공유 서버에 붙음
+use_shared_server = false       # true 시 `agy server start` 공유 서버에 붙음 (agy 전용)
+# claude_effort = ""            # claude 전용: low | medium | high | xhigh | max
+# codex_effort = ""             # codex 전용: low | medium | high
 turn_timeout_seconds = 600.0
 triage_timeout_seconds = 60.0
 rollover_input_tokens = 120000  # 이 토큰을 넘으면 memory 정리 후 새 세션으로 롤오버

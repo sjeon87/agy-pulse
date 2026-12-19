@@ -1,4 +1,4 @@
-"""Persistent `agy --input-format stream-json --output-format stream-json` pipe worker."""
+"""Persistent agent pipe base class and Antigravity (`agy`) stream-json worker."""
 
 from __future__ import annotations
 
@@ -22,14 +22,17 @@ from agy_pulse.types import ActiveTurnContext, TurnResult, TurnUsage
 log = logging.getLogger(__name__)
 
 StepCallback = Callable[[dict[str, Any]], Awaitable[None]]
+ApprovalHandler = Callable[[str, str, dict[str, Any], Path | None], Awaitable[dict[str, Any]]]
 
 
 class AgyPipeError(RuntimeError):
-    """Raised when the persistent agy pipe fails or times out."""
+    """Raised when a persistent agent pipe fails or times out."""
 
 
-class AgyPipeWorker:
-    """Supervises one long-lived `agy` stream-json subprocess with prompt caching and resume."""
+class BasePipeWorker:
+    """Common lifecycle, watchdog, env scrubbing, and turn serialization for CLI agent pipes."""
+
+    backend: str = "agy"
 
     def __init__(
         self,
@@ -46,6 +49,7 @@ class AgyPipeWorker:
         mode: str | None = None,
         extra_dirs: list[str] | None = None,
         on_conversation_id: Callable[[str], None] | None = None,
+        approval_handler: ApprovalHandler | None = None,
     ) -> None:
         self.lane = lane
         self.model = model
@@ -59,6 +63,7 @@ class AgyPipeWorker:
         self.mode = mode or pipe_cfg.mode
         self.extra_dirs = list(extra_dirs or [])
         self.on_conversation_id = on_conversation_id
+        self.approval_handler = approval_handler
 
         self._proc: asyncio.subprocess.Process | None = None
         self._stderr_task: asyncio.Task[None] | None = None
@@ -104,35 +109,12 @@ class AgyPipeWorker:
             paused += max(0.0, now - self._watchdog_pause_started)
         return max(0.0, (now - turn_start) - paused)
 
+    def _resolve_binary(self) -> str:
+        raw = self.pipe_cfg.resolved_binary(self.lane, backend_override=self.backend)
+        return shutil.which(raw) or raw
+
     def build_argv(self, *, resume_conversation_id: str | None = None) -> list[str]:
-        binary = shutil.which(self.pipe_cfg.binary) or self.pipe_cfg.binary
-        argv = [
-            binary,
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--model",
-            self.model,
-            "--mode",
-            self.mode,
-            "--settings",
-            str(self.settings_path),
-            "--print-timeout",
-            "0s",
-        ]
-        if self.pipe_cfg.use_shared_server:
-            argv.append("--server")
-        else:
-            argv.append("--no-server")
-        if self.sandbox:
-            argv.append("--sandbox")
-        if resume_conversation_id:
-            argv += ["--conversation", resume_conversation_id]
-        for extra_dir in self.extra_dirs:
-            argv += ["--add-dir", str(Path(extra_dir).expanduser().resolve())]
-        argv += list(self.pipe_cfg.extra_args)
-        return argv
+        raise NotImplementedError
 
     def build_env(self) -> dict[str, str]:
         env = scrub_env_for_agy()
@@ -142,6 +124,7 @@ class AgyPipeWorker:
             env["PATH"] = f"{venv_bin}{os.pathsep}{cur_path}" if cur_path else venv_bin
         env["AGY_PULSE_SOCKET"] = str(self.socket_path)
         env["AGY_PULSE_LANE"] = self.lane
+        env["AGY_PULSE_BACKEND"] = self.backend
         env["AGY_PULSE_HOME"] = str(self.home_dir)
         env["AGY_PULSE_HOOK_TIMEOUT"] = str(max(10, self.hook_timeout_seconds - 10))
         return env
@@ -156,7 +139,13 @@ class AgyPipeWorker:
         env = self.build_env()
         self._stderr_tail.clear()
 
-        log.info("[%s] Spawning agy pipe (model=%s, resume=%s)", self.lane, self.model, self.conversation_id or "new")
+        log.info(
+            "[%s/%s] Spawning pipe (model=%s, resume=%s)",
+            self.backend,
+            self.lane,
+            self.model or "default",
+            self.conversation_id or "new",
+        )
         self._proc = await asyncio.create_subprocess_exec(
             *argv,
             stdin=asyncio.subprocess.PIPE,
@@ -168,7 +157,7 @@ class AgyPipeWorker:
             start_new_session=True,
         )
         self.started_at = datetime.now(timezone.utc)
-        self._stderr_task = asyncio.create_task(self._drain_stderr(), name=f"agy-stderr-{self.lane}")
+        self._stderr_task = asyncio.create_task(self._drain_stderr(), name=f"{self.backend}-stderr-{self.lane}")
 
     async def _drain_stderr(self) -> None:
         assert self._proc is not None and self._proc.stderr is not None
@@ -180,11 +169,11 @@ class AgyPipeWorker:
                 text = line.decode("utf-8", errors="replace").rstrip()
                 if text:
                     self._stderr_tail.append(text)
-                    log.debug("[%s stderr] %s", self.lane, text)
+                    log.debug("[%s/%s stderr] %s", self.backend, self.lane, text)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            log.debug("[%s stderr reader stopped] %s", self.lane, exc)
+            log.debug("[%s/%s stderr reader stopped] %s", self.backend, self.lane, exc)
 
     async def stop(self) -> None:
         proc = self._proc
@@ -258,7 +247,12 @@ class AgyPipeWorker:
             except AgyPipeError:
                 # If resuming an old conversation failed immediately, retry once on a fresh conversation.
                 if self.conversation_id and self.turns_in_session == 0:
-                    log.warning("[%s] Resume failed on %s; retrying with fresh session", self.lane, self.conversation_id)
+                    log.warning(
+                        "[%s/%s] Resume failed on %s; retrying with fresh session",
+                        self.backend,
+                        self.lane,
+                        self.conversation_id,
+                    )
                     await self.stop()
                     self.conversation_id = None
                     if self.on_conversation_id:
@@ -270,6 +264,68 @@ class AgyPipeWorker:
                         on_step=on_step,
                     )
                 raise
+
+    async def _run_turn_locked(
+        self,
+        prompt: str,
+        *,
+        turn_context: ActiveTurnContext,
+        timeout: float,
+        on_step: StepCallback | None,
+    ) -> TurnResult:
+        raise NotImplementedError
+
+    def status_dict(self) -> dict[str, Any]:
+        return {
+            "backend": self.backend,
+            "lane": self.lane,
+            "running": self.is_running,
+            "pid": self.pid,
+            "model": self.model or "default",
+            "conversation_id": self.conversation_id,
+            "turns_in_session": self.turns_in_session,
+            "last_step_input_tokens": self.last_step_input_tokens,
+            "cumulative_total_tokens": self.cumulative_usage.total_tokens,
+            "cumulative_cache_read_tokens": self.cumulative_usage.cache_read_tokens,
+            "busy": self.active_turn is not None,
+            "active_source": self.active_turn.source if self.active_turn else None,
+        }
+
+
+class AgyPipeWorker(BasePipeWorker):
+    """Supervises one long-lived `agy` stream-json subprocess with prompt caching and resume."""
+
+    backend: str = "agy"
+
+    def build_argv(self, *, resume_conversation_id: str | None = None) -> list[str]:
+        binary = self._resolve_binary()
+        argv = [
+            binary,
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--model",
+            self.model,
+            "--mode",
+            self.mode,
+            "--settings",
+            str(self.settings_path),
+            "--print-timeout",
+            "0s",
+        ]
+        if self.pipe_cfg.use_shared_server:
+            argv.append("--server")
+        else:
+            argv.append("--no-server")
+        if self.sandbox:
+            argv.append("--sandbox")
+        if resume_conversation_id:
+            argv += ["--conversation", resume_conversation_id]
+        for extra_dir in self.extra_dirs:
+            argv += ["--add-dir", str(Path(extra_dir).expanduser().resolve())]
+        argv += list(self.pipe_cfg.extra_args)
+        return argv
 
     async def _run_turn_locked(
         self,
@@ -392,18 +448,3 @@ class AgyPipeWorker:
             self._watchdog_paused = False
             self._watchdog_pause_started = None
             self._watchdog_paused_total = 0.0
-
-    def status_dict(self) -> dict[str, Any]:
-        return {
-            "lane": self.lane,
-            "running": self.is_running,
-            "pid": self.pid,
-            "model": self.model,
-            "conversation_id": self.conversation_id,
-            "turns_in_session": self.turns_in_session,
-            "last_step_input_tokens": self.last_step_input_tokens,
-            "cumulative_total_tokens": self.cumulative_usage.total_tokens,
-            "cumulative_cache_read_tokens": self.cumulative_usage.cache_read_tokens,
-            "busy": self.active_turn is not None,
-            "active_source": self.active_turn.source if self.active_turn else None,
-        }

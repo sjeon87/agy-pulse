@@ -8,10 +8,11 @@
 
 도구·스킬·MCP·메모리는 전부 로그인된 **`agy` CLI**가 직접 소유하고, 앞단의 경량 데몬(`agy-pulse`)은 오직 **센서 감지 · 2단 트리아지 · 상주 파이프 관리 · 텔레그램 입출력 · `PreToolUse` 실시간 승인 게이트**만 담당합니다.
 
+- **멀티 백엔드 CLI 지원 (`agy` / `claude` / `codex`)**: Google Antigravity CLI(`agy`), Claude Code(`claude`), OpenAI Codex CLI(`codex`) 중 원하는 백엔드로 교체하거나, `main_backend`·`triage_backend`를 파이프별로 혼합 운영 가능
 - **핵심 의존성 제로**: Python 3.11+ 표준 라이브러리만 사용
-- **구독 계정 그대로**: 별도 API 키 없이 로그인된 `agy` CLI Google 계정 쿼터 사용
-- **콜드스타트 제거 & 캐시 유지**: `agy --input-format stream-json --output-format stream-json` 상주 프로세스 + 재시작 시 `--conversation <id>` 자동 복구
-- **턴 중간 텔레그램 실시간 승인**: `.agents/hooks.json`의 `PreToolUse` 훅이 Unix 소켓(`0600`)으로 데몬에 문의해 텔레그램 인라인 버튼(`✅ 승인` / `❌ 거절`)으로 턴을 끊지 않고 도구 실행을 승인·거절
+- **구독 계정 그대로**: 별도 API 키 없이 로그인된 `agy` / `claude` / `codex` 구독 계정 그대로 사용
+- **콜드스타트 제거 & 캐시 유지**: 상주 프로세스(`agy`/`claude` `stream-json`, `codex app-server` JSON-RPC) + 재시작 시 백엔드별 세션 ID 자동 복구
+- **턴 중간 텔레그램 실시간 승인**: 백엔드별 `PreToolUse` 훅(`.agents/hooks.json`, Claude `--settings`, `.codex/hooks.json`) 및 Codex `app-server` 네이티브 승인 RPC를 데몬 정책 엔진에 연결해 텔레그램 인라인 버튼(`✅ 승인` / `❌ 거절`)으로 턴을 끊지 않고 도구 실행을 승인·거절
 
 ## 아키텍처
 
@@ -86,6 +87,29 @@ uv run agy-pulse init
    uv run agy-pulse run
    ```
 
+## 백엔드 전환 (`agy` / `claude` / `codex`)
+
+`~/.agy-pulse/config.toml`의 `[agy]` (또는 `[agent]`) 섹션에서 백엔드를 지정합니다.
+
+```toml
+[agy]
+backend = "claude"            # agy | claude | codex
+# 파이프별 혼합 운영도 가능:
+# main_backend = "codex"
+# triage_backend = "claude"
+```
+
+- **Antigravity (`agy`)**: `agy --input-format stream-json` + `.agents/hooks.json` + `.agents/rules/pulse-memory.md` (`@[...]` 메모리 자동 로드)
+- **Claude Code (`claude`)**: `claude -p --input-format stream-json --output-format stream-json --permission-prompts none` + `--settings` `PreToolUse` 훅 + `CLAUDE.md`(`@memory/MEMORY.md`·`@memory/ACTIVE.md` 자동 임포트). `claude auth login` 또는 `ANTHROPIC_API_KEY` 필요.
+- **OpenAI Codex (`codex`)**: 상주 `codex app-server`(JSON-RPC 2.0) + 네이티브 `requestApproval`을 하이브리드 정책 엔진·텔레그램 인라인 승인에 직결 + `.codex/hooks.json` 이중 방어 + 새 스레드 시작 시 `developerInstructions`로 `MEMORY.md`·`ACTIVE.md` 자동 주입. `codex login` 또는 `OPENAI_API_KEY` 필요.
+
+CLI 단발 테스트나 텔레그램 실시간 전환도 지원합니다.
+
+```bash
+uv run agy-pulse ask --backend claude "memory/ 상태를 확인해줘"
+uv run agy-pulse ask --backend codex "memory/ 상태를 확인해줘"
+```
+
 ## 상시 운영 (macOS `launchd`)
 
 ```bash
@@ -118,6 +142,7 @@ uv run agy-pulse webhook-test github --body '{"action":"opened","title":"PR #12"
 - `/new`: 메인 `agy` 대화를 새 세션으로 즉시 초기화
 - `/rotate`: `memory/`에 핵심 맥락 정리 후 새 세션으로 롤오버
 - `/model [slug]`: 메인 파이프 모델 조회 또는 기존 대화를 유지한 채 즉시 전환 (예: `/model gemini-4-neon-medium`)
+- `/backend [agy|claude|codex]`: 메인 파이프 백엔드 조회 또는 실시간 전환 (백엔드별 대화 ID 독립 유지)
 - `/triage [on|off]`: 경량 트리아지 파이프 실시간 토글
 - `/schedule`: 활성 예약 목록 조회
 - `/digest`: 버퍼에 쌓인 다이제스트 브리핑 즉시 생성

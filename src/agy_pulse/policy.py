@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
+import shlex
 from typing import Any
 
 from agy_pulse.config import PolicyConfig
@@ -19,6 +20,7 @@ from agy_pulse.types import ActiveTurnContext, TrustLevel
 
 READ_ONLY_TOOLS: frozenset[str] = frozenset(
     {
+        # Antigravity (agy)
         "read_file",
         "view_file",
         "list_dir",
@@ -42,11 +44,28 @@ READ_ONLY_TOOLS: frozenset[str] = frozenset(
         "browser_list_network_requests",
         "browser_get_network_request",
         "capture_browser_console_logs",
+        # Claude Code
+        "Read",
+        "Glob",
+        "Grep",
+        "LS",
+        "WebSearch",
+        "WebFetch",
+        "ToolSearch",
+        "TaskList",
+        "TaskGet",
+        "ListMcpResourcesTool",
+        "ReadMcpResourceTool",
+        # Codex
+        "web_search",
+        "view_image",
+        "imageView",
     }
 )
 
 FILE_WRITE_TOOLS: frozenset[str] = frozenset(
     {
+        # Antigravity (agy)
         "write_file",
         "edit_file",
         "write_to_file",
@@ -54,14 +73,39 @@ FILE_WRITE_TOOLS: frozenset[str] = frozenset(
         "multi_replace_file_content",
         "sed_file",
         "notebook_edit",
+        # Claude Code
+        "Write",
+        "Edit",
+        "MultiEdit",
+        "NotebookEdit",
+        # Codex
+        "fileChange",
+        "apply_patch",
+    }
+)
+
+SHELL_TOOLS: frozenset[str] = frozenset(
+    {
+        "run_command",       # agy
+        "Bash",              # claude / codex hooks
+        "commandExecution",  # codex app-server
+        "shell",             # codex legacy
+        "exec_command",      # codex unified exec
     }
 )
 
 SUBAGENT_TOOLS: frozenset[str] = frozenset(
     {
+        # Antigravity (agy)
         "invoke_subagent",
         "define_subagent",
         "send_message",
+        # Claude Code
+        "Agent",
+        "Task",
+        "SendMessage",
+        # Codex
+        "collabAgentToolCall",
     }
 )
 
@@ -71,11 +115,22 @@ _PATH_ARG_KEYS: tuple[str, ...] = (
     "AbsolutePath",
     "TargetFile",
     "file_path",
+    "notebook_path",
     "directory_path",
     "DirectoryPath",
     "SearchPath",
     "ScriptPath",
     "output_path",
+    "grantRoot",
+)
+
+_PATH_LIST_KEYS: tuple[str, ...] = (
+    "paths",
+    "files",
+)
+
+_SHELL_WRAPPERS: frozenset[str] = frozenset(
+    {"/bin/sh", "/bin/bash", "/bin/zsh", "/usr/bin/env", "sh", "bash", "zsh"}
 )
 
 
@@ -86,27 +141,66 @@ class PolicyDecision:
     summary: str
 
 
+def normalize_shell_command(raw: Any) -> str:
+    """Unwrap a single non-nested shell wrapper like `/bin/zsh -lc 'cmd'` safely."""
+    if isinstance(raw, list):
+        parts = [str(x) for x in raw]
+        if len(parts) == 3 and parts[0] in _SHELL_WRAPPERS and parts[1] in ("-c", "-lc", "-cl"):
+            return parts[2].strip()
+        return shlex.join(parts).strip()
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    try:
+        tokens = shlex.split(text)
+    except ValueError:
+        return text
+    if len(tokens) == 3 and tokens[0] in _SHELL_WRAPPERS and tokens[1] in ("-c", "-lc", "-cl"):
+        return tokens[2].strip()
+    return text
+
+
 def extract_paths(args: dict[str, Any]) -> list[str]:
     paths: list[str] = []
     for key in _PATH_ARG_KEYS:
         val = args.get(key)
         if isinstance(val, str) and val.strip():
             paths.append(val.strip())
+    for key in _PATH_LIST_KEYS:
+        val = args.get(key)
+        if isinstance(val, list):
+            for item in val:
+                if isinstance(item, str) and item.strip():
+                    paths.append(item.strip())
     return paths
 
 
-def summarize_tool_call(tool_name: str, args: dict[str, Any]) -> str:
-    if tool_name == "run_command":
-        cmd = str(args.get("CommandLine") or args.get("command") or "").strip()
-        return f"run_command: {cmd[:240]}"
+def _canonical_mcp_name(tool_name: str, args: dict[str, Any]) -> str:
     if tool_name == "call_mcp_tool":
-        srv = args.get("ServerName", "?")
-        fn = args.get("ToolName", "?")
-        a = json.dumps(args.get("Arguments", {}), ensure_ascii=False)[:180]
-        return f"mcp({srv}/{fn}): {a}"
-    if tool_name in FILE_WRITE_TOOLS or tool_name in ("read_file", "view_file"):
+        return f"{args.get('ServerName', '')}/{args.get('ToolName', '')}"
+    if tool_name == "mcpToolCall":
+        return f"{args.get('server', '')}/{args.get('tool', '')}"
+    if tool_name.startswith("mcp__"):
+        parts = tool_name[5:].split("__", 1)
+        if len(parts) == 2:
+            return f"{parts[0]}/{parts[1]}"
+    return tool_name
+
+
+def summarize_tool_call(tool_name: str, args: dict[str, Any]) -> str:
+    if tool_name in SHELL_TOOLS:
+        cmd = normalize_shell_command(args.get("CommandLine") or args.get("command") or "")
+        return f"{tool_name}: {cmd[:240]}"
+    if tool_name in ("call_mcp_tool", "mcpToolCall") or tool_name.startswith("mcp_"):
+        canon = _canonical_mcp_name(tool_name, args)
+        payload = args.get("Arguments") or args.get("arguments") or args
+        a = json.dumps(payload, ensure_ascii=False)[:180]
+        return f"mcp({canon}): {a}"
+    if tool_name in FILE_WRITE_TOOLS or tool_name in ("read_file", "view_file", "Read"):
         ps = extract_paths(args)
-        target = ps[0] if ps else "?"
+        target = ", ".join(ps[:3]) if ps else "?"
+        if len(ps) > 3:
+            target += f" (+{len(ps) - 3})"
         return f"{tool_name}: {target}"
     compact = json.dumps(args, ensure_ascii=False)
     if len(compact) > 220:
@@ -153,15 +247,19 @@ class PolicyEngine:
             if blocked:
                 return PolicyDecision("deny", reason, summary)
 
-        if tool_name == "run_command":
-            cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or "").strip()
-            blocked, reason = command_touches_sensitive_path(
-                cmd,
-                home_dir=self.home_dir,
-                extra_deny_patterns=self.cfg.deny_path_patterns,
-            )
-            if blocked:
-                return PolicyDecision("deny", reason, summary)
+        if tool_name in SHELL_TOOLS:
+            raw_cmd = tool_args.get("CommandLine") or tool_args.get("command") or ""
+            cmd = normalize_shell_command(raw_cmd)
+            for candidate in (str(raw_cmd), cmd):
+                if not candidate:
+                    continue
+                blocked, reason = command_touches_sensitive_path(
+                    candidate,
+                    home_dir=self.home_dir,
+                    extra_deny_patterns=self.cfg.deny_path_patterns,
+                )
+                if blocked:
+                    return PolicyDecision("deny", reason, summary)
 
         # 3. Read-only built-in tools are always auto-approved (after path checks).
         if tool_name in READ_ONLY_TOOLS:
@@ -193,8 +291,8 @@ class PolicyEngine:
             return PolicyDecision("ask", why, summary)
 
         # 6. Shell commands.
-        if tool_name == "run_command":
-            cmd = str(tool_args.get("CommandLine") or tool_args.get("command") or "").strip()
+        if tool_name in SHELL_TOOLS:
+            cmd = normalize_shell_command(tool_args.get("CommandLine") or tool_args.get("command") or "")
             has_meta = has_shell_metacharacters(cmd)
             if not has_meta:
                 if any(rx.search(cmd) for rx in self._read_cmd_res):
@@ -217,11 +315,8 @@ class PolicyEngine:
             return PolicyDecision("ask", why, summary)
 
         # 7. MCP tool calls.
-        if tool_name == "call_mcp_tool" or tool_name.startswith("mcp_"):
-            if tool_name == "call_mcp_tool":
-                canonical = f"{tool_args.get('ServerName', '')}/{tool_args.get('ToolName', '')}"
-            else:
-                canonical = tool_name
+        if tool_name in ("call_mcp_tool", "mcpToolCall", "mcpElicitation") or tool_name.startswith("mcp_"):
+            canonical = _canonical_mcp_name(tool_name, tool_args)
             if canonical in self.cfg.allow_read_mcp_tools:
                 return PolicyDecision("auto_approve", f"Allowlisted read-only MCP tool ({canonical})", summary)
             if mode == "autonomous" and trust == TrustLevel.TRUSTED:

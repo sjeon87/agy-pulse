@@ -5,10 +5,11 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import subprocess
 import sys
 
-from agy_pulse.config import PulseConfig
+from agy_pulse.config import SUPPORTED_BACKENDS, PulseConfig
 
 SERVICE_LABEL = "com.agy-pulse.daemon"
 
@@ -20,7 +21,32 @@ def plist_path() -> Path:
 def build_plist(cfg: PulseConfig) -> dict[str, object]:
     home = str(Path.home())
     venv_bin = str(Path(sys.executable).parent)
-    env_path = f"{venv_bin}:{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    path_parts = [
+        venv_bin,
+        f"{home}/.local/bin",
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ]
+    # Capture non-standard CLI dirs (e.g. nvm/volta/mise for codex) so launchd can find them.
+    candidates = [
+        *SUPPORTED_BACKENDS,
+        cfg.agy.binary,
+        cfg.agy.main_binary,
+        cfg.agy.triage_binary,
+    ]
+    for name in candidates:
+        if not name:
+            continue
+        found = shutil.which(name)
+        if found:
+            parent = str(Path(found).resolve().parent)
+            if parent not in path_parts:
+                path_parts.insert(1, parent)
+    env_path = ":".join(path_parts)
     cfg.logs_dir.mkdir(parents=True, exist_ok=True)
     return {
         "Label": SERVICE_LABEL,
