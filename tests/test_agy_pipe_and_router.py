@@ -231,3 +231,147 @@ def test_quiet_hours_overnight_wrap() -> None:
     assert is_quiet_hours(cfg, datetime(2026, 12, 19, 23, 30, tzinfo=tz)) is True
     assert is_quiet_hours(cfg, datetime(2026, 12, 19, 2, 15, tzinfo=tz)) is True
     assert is_quiet_hours(cfg, datetime(2026, 12, 19, 10, 0, tzinfo=tz)) is False
+
+
+def test_agy_pipe_build_argv_sandbox_and_skip_permissions(tmp_path: Path) -> None:
+    cfg = PulseConfig(home_dir=tmp_path / "pulse")
+    main_ws, triage_ws, settings_path = ensure_workspaces(cfg)
+
+    # Default main (sandbox=False, mode=auto): disables agy internal sandbox/classifier so PreToolUse is sole gate
+    main_default = AgyPipeWorker(
+        lane="main",
+        model=cfg.agy.main_model,
+        workspace_dir=main_ws,
+        settings_path=settings_path,
+        socket_path=cfg.socket_path,
+        home_dir=cfg.home_dir,
+        pipe_cfg=cfg.agy,
+        sandbox=False,
+        mode="auto",
+    )
+    argv_default = main_default.build_argv()
+    assert "--dangerously-skip-permissions" in argv_default
+    assert "--sandbox" not in argv_default
+
+    # Sandboxed main: passes --sandbox, never skips permissions
+    main_sandboxed = AgyPipeWorker(
+        lane="main",
+        model=cfg.agy.main_model,
+        workspace_dir=main_ws,
+        settings_path=settings_path,
+        socket_path=cfg.socket_path,
+        home_dir=cfg.home_dir,
+        pipe_cfg=cfg.agy,
+        sandbox=True,
+        mode="auto",
+    )
+    argv_sb = main_sandboxed.build_argv()
+    assert "--sandbox" in argv_sb
+    assert "--dangerously-skip-permissions" not in argv_sb
+
+    # Plan mode main & triage lane never skip permissions
+    main_plan = AgyPipeWorker(
+        lane="main",
+        model=cfg.agy.main_model,
+        workspace_dir=main_ws,
+        settings_path=settings_path,
+        socket_path=cfg.socket_path,
+        home_dir=cfg.home_dir,
+        pipe_cfg=cfg.agy,
+        sandbox=False,
+        mode="plan",
+    )
+    assert "--dangerously-skip-permissions" not in main_plan.build_argv()
+
+    triage = AgyPipeWorker(
+        lane="triage",
+        model=cfg.agy.triage_model,
+        workspace_dir=triage_ws,
+        settings_path=settings_path,
+        socket_path=cfg.socket_path,
+        home_dir=cfg.home_dir,
+        pipe_cfg=cfg.agy,
+        sandbox=False,
+        mode="auto",
+    )
+    assert "--dangerously-skip-permissions" not in triage.build_argv()
+
+
+def test_direct_chat_empty_response_surfaces_step_error(tmp_path: Path) -> None:
+    empty_err_script = f"""#!{sys.executable}
+import json, sys
+
+conv_id = "conv-empty-err-1"
+print(json.dumps({{"event": "init", "conversation_id": conv_id}}), flush=True)
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    print(json.dumps({{
+        "event": "step_update",
+        "step_update": {{
+            "conversation_id": conv_id,
+            "step_index": 2,
+            "state": "ERROR",
+            "step_type": "tool",
+            "tool_name": "run_command",
+            "error": "permission check failed for unsandboxed command",
+        }},
+    }}), flush=True)
+    print(json.dumps({{
+        "event": "result",
+        "result": {{
+            "conversation_id": conv_id,
+            "status": "SUCCESS",
+            "response": "",
+            "duration_seconds": 0.1,
+            "num_turns": 1,
+            "usage": {{"input_tokens": 100, "output_tokens": 0, "total_tokens": 100}},
+        }},
+    }}), flush=True)
+"""
+
+    async def _run() -> None:
+        fake_bin = tmp_path / "fake_agy_empty"
+        fake_bin.write_text(empty_err_script, encoding="utf-8")
+        os.chmod(fake_bin, stat.S_IRWXU)
+
+        cfg = PulseConfig(home_dir=tmp_path / "pulse")
+        cfg.agy.binary = str(fake_bin)
+        cfg.telegram.chat_id = "chat1"
+
+        main_ws, _, settings_path = ensure_workspaces(cfg)
+        store = PulseStore(cfg.db_path)
+        tg = FakeTelegram(cfg.telegram, store=store, attachments_dir=main_ws / "inbox" / "attachments")
+        main_pipe = AgyPipeWorker(
+            lane="main",
+            model=cfg.agy.main_model,
+            workspace_dir=main_ws,
+            settings_path=settings_path,
+            socket_path=cfg.socket_path,
+            home_dir=cfg.home_dir,
+            pipe_cfg=cfg.agy,
+        )
+        router = EventRouter(cfg=cfg, store=store, telegram=tg, main_pipe=main_pipe, triage_pipe=None)
+        await main_pipe.start()
+        try:
+            out = await router.handle_event(
+                Event(
+                    source="telegram",
+                    kind="telegram.message",
+                    title="msg",
+                    body="지금 해봐",
+                    trust=TrustLevel.TRUSTED,
+                    priority=Priority.HIGH,
+                    reply_chat_id="chat1",
+                    bypass_triage=True,
+                )
+            )
+            assert out is not None
+            assert "응답 없이 중단" in out
+            assert "permission check failed" in out
+            assert len(tg.sent) == 1
+        finally:
+            await main_pipe.stop()
+            store.close()
+
+    asyncio.run(_run())

@@ -393,3 +393,49 @@ def test_dynamic_allowlist_smart_rules_context_scope_and_safety_guards(tmp_path:
         )
     finally:
         store.close()
+
+
+def test_hook_server_reads_fragmented_large_payload_until_eof(tmp_path: Path) -> None:
+    async def _run() -> None:
+        cfg = PulseConfig(home_dir=tmp_path / "pulse")
+        main_ws, _, _ = ensure_workspaces(cfg)
+        store = PulseStore(cfg.db_path)
+        policy = PolicyEngine(cfg.policy, home_dir=cfg.home_dir, workspace_dir=main_ws)
+
+        hook_server = HookServer(
+            socket_path=cfg.socket_path,
+            policy=policy,
+            store=store,
+            get_active_turn=lambda lane: _turn(TrustLevel.TRUSTED),
+            is_kill_switch=lambda: False,
+        )
+        await hook_server.start()
+        try:
+            # Build a ~220 KB PostToolUse payload containing a secret near the end,
+            # and intentionally dribble it in multiple chunks so a single read() would truncate it.
+            big_text = ("x" * 220_000) + " sk-proj-abcdefghijklmnopqrstuvwxyz12345"
+            wire = (json.dumps({"kind": "post_tool", "lane": "main", "payload": {"result": big_text}}) + "\n").encode("utf-8")
+
+            reader, writer = await asyncio.open_unix_connection(str(cfg.socket_path))
+            try:
+                step = 4096
+                for offset in range(0, len(wire), step):
+                    writer.write(wire[offset : offset + step])
+                    await writer.drain()
+                    if offset == 0:
+                        await asyncio.sleep(0.02)
+                writer.write_eof()
+                resp_raw = await asyncio.wait_for(reader.read(), timeout=5.0)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+            resp = json.loads(resp_raw.decode("utf-8").strip())
+            assert "overwriteResult" in resp
+            assert "[REDACTED:OPENAI_KEY]" in resp["overwriteResult"]
+            assert "sk-proj-" not in resp["overwriteResult"]
+        finally:
+            await hook_server.stop()
+            store.close()
+
+    asyncio.run(_run())

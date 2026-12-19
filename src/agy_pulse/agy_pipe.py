@@ -320,6 +320,13 @@ class AgyPipeWorker(BasePipeWorker):
             argv.append("--no-server")
         if self.sandbox:
             argv.append("--sandbox")
+        elif self.lane != "triage" and self.mode != "plan":
+            # In agy CLI, `--mode auto` turns on the OS terminal sandbox and a secondary
+            # headless permission classifier that soft-denies unsandboxed commands even after
+            # our PreToolUse hook approves them. When sandbox=False on the main lane, disable
+            # agy's internal permission prompt/sandbox so agy-pulse's fail-closed PreToolUse
+            # hook (PolicyEngine + Telegram/Android approval cards) acts as the single gate.
+            argv.append("--dangerously-skip-permissions")
         if resume_conversation_id:
             argv += ["--conversation", resume_conversation_id]
         for extra_dir in self.extra_dirs:
@@ -358,6 +365,7 @@ class AgyPipeWorker(BasePipeWorker):
 
         tools_called: list[str] = []
         last_step_input = self.last_step_input_tokens
+        last_step_error = ""
 
         try:
             while True:
@@ -405,6 +413,9 @@ class AgyPipeWorker(BasePipeWorker):
                         tname = str(step.get("tool_name") or "")
                         if tname:
                             tools_called.append(tname)
+                    step_err = str(step.get("error") or "").strip()
+                    if step.get("state") == "ERROR" or step_err:
+                        last_step_error = step_err or str(step.get("tool_name") or "step error")
                     usage = step.get("usage")
                     if isinstance(usage, dict):
                         step_in = int(usage.get("input_tokens", 0) or 0) + int(usage.get("cache_read_tokens", 0) or 0)
@@ -429,6 +440,8 @@ class AgyPipeWorker(BasePipeWorker):
                     status = str(res.get("status") or "ERROR")
                     response = str(res.get("response") or "")
                     error = str(res.get("error") or "")
+                    if not error and not response.strip() and last_step_error:
+                        error = last_step_error
                     turn_result = TurnResult(
                         conversation_id=conv_id,
                         status=status,

@@ -406,6 +406,32 @@ class EventRouter:
                         text=safe_resp,
                     )
                 sent = safe_resp
+        elif not res.response.strip() and ev.source in ("android_chat", "telegram"):
+            detail = f": {res.error[:300]}" if res.error else ""
+            err_msg = f"⚠️ 작업이 응답 없이 중단되었습니다{detail}"
+            self.store.audit(
+                "main.empty_reply",
+                ev.source,
+                err_msg,
+                {"conversation_id": res.conversation_id, "tools": res.tools_called, "error": res.error},
+            )
+            if is_android_chat and self.android_sensor is not None:
+                await self.android_sensor.publish_chat_message(
+                    role="system",
+                    source="android_chat",
+                    kind="chat.error",
+                    text=err_msg,
+                    device_id=ev.reply_device_id,
+                    reply_to_client_msg_id=ev.reply_client_msg_id,
+                    is_proactive=False,
+                )
+            elif ev.source == "telegram":
+                await self.telegram.send_message(
+                    err_msg,
+                    chat_id=ev.reply_chat_id,
+                    reply_to_message_id=ev.reply_to_message_id,
+                )
+            sent = err_msg
 
         await self._maybe_rollover_main()
         return sent

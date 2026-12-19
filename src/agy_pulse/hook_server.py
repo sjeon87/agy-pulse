@@ -23,6 +23,24 @@ ApprovalResolvedNotifier = Callable[[ApprovalRequest, bool, str], Awaitable[None
 WatchdogCallback = Callable[[str], None]
 
 
+_MAX_HOOK_PAYLOAD_BYTES = 2_000_000
+
+
+async def _read_stream_bounded(reader: asyncio.StreamReader, max_bytes: int = _MAX_HOOK_PAYLOAD_BYTES) -> bytes:
+    """Read an entire Unix-socket message until EOF while enforcing an upper size limit."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await reader.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(f"Hook payload exceeded {max_bytes} bytes")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 class HookServer:
     """Listens on a 0600 Unix socket and gates live agy tool calls."""
 
@@ -159,7 +177,7 @@ class HookServer:
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
-            raw = await asyncio.wait_for(reader.read(2_000_000), timeout=10.0)
+            raw = await asyncio.wait_for(_read_stream_bounded(reader, _MAX_HOOK_PAYLOAD_BYTES), timeout=10.0)
             if not raw:
                 return
             req = json.loads(raw.decode("utf-8").strip())
