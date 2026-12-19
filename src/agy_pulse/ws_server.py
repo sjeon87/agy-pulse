@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import struct
+import time
 from typing import Any
 from urllib.parse import urlparse
 
@@ -308,7 +309,7 @@ class WebSocketConnection:
                 await self.send_pong(payload)
                 continue
             if opcode == OP_PONG:
-                self.last_pong_at = asyncio.get_running_loop().time()
+                self.last_pong_at = time.monotonic()
                 continue
             if opcode == OP_CLOSE:
                 code = 1000

@@ -482,8 +482,20 @@ class AndroidSensor(Sensor):
 
     async def _heartbeat_loop(self, sess: AndroidDeviceSession) -> None:
         interval = max(5.0, float(self.cfg.heartbeat_interval_seconds))
+        dead_after = interval * 2.5 + 15.0
         while not sess.ws.closed:
             await asyncio.sleep(interval)
+            last_activity = max(sess.last_seen_monotonic, sess.ws.last_pong_at)
+            idle = time.monotonic() - last_activity
+            if idle > dead_after:
+                log.warning(
+                    "Android session %s (%s) heartbeat timed out after %.0fs; closing stale socket",
+                    sess.device_id,
+                    sess.session_id,
+                    idle,
+                )
+                await sess.ws.close(1001, "Heartbeat timeout")
+                return
             try:
                 await sess.ws.send_ping(b"hb")
             except Exception:
@@ -702,28 +714,66 @@ class AndroidSensor(Sensor):
             }
         )
 
-        # Handle slash commands immediately without waiting on an active turn
+        # Handle slash commands off the WS read loop so commands that invoke
+        # `send_command` back to the same device (e.g. `/android status`) never deadlock.
         if text.startswith("/") and self.on_chat_command is not None:
             parts = text.split(None, 1)
             cmd = parts[0].split("@", 1)[0].lower()
             arg = parts[1].strip() if len(parts) > 1 else ""
-            try:
-                reply = await self.on_chat_command(sess.device_id, cmd, arg)
-            except Exception as exc:
-                log.exception("Android chat command %s failed: %s", cmd, exc)
-                reply = f"⚠️ 명령 실행 오류 ({cmd}): {exc}"
-            if reply is not None:
-                await self.publish_chat_message(
-                    role="system",
-                    source="android_chat",
-                    kind="chat.command_reply",
-                    text=reply,
-                    device_id=sess.device_id,
-                    reply_to_client_msg_id=client_msg_id,
-                    is_proactive=False,
-                )
-                return
+            task = asyncio.create_task(
+                self._run_chat_command_bg(
+                    sess=sess,
+                    client_msg_id=client_msg_id,
+                    cmd=cmd,
+                    arg=arg,
+                    raw_text=text,
+                    attachments=attachments,
+                ),
+                name=f"android-chat-cmd-{sess.device_id}",
+            )
+            self._client_tasks.add(task)
+            task.add_done_callback(self._client_tasks.discard)
+            return
 
+        await self._emit_chat_event(sess, client_msg_id=client_msg_id, text=text, attachments=attachments)
+
+    async def _run_chat_command_bg(
+        self,
+        *,
+        sess: AndroidDeviceSession,
+        client_msg_id: str,
+        cmd: str,
+        arg: str,
+        raw_text: str,
+        attachments: list[str],
+    ) -> None:
+        assert self.on_chat_command is not None
+        try:
+            reply = await self.on_chat_command(sess.device_id, cmd, arg)
+        except Exception as exc:
+            log.exception("Android chat command %s failed: %s", cmd, exc)
+            reply = f"⚠️ 명령 실행 오류 ({cmd}): {exc}"
+        if reply is not None:
+            await self.publish_chat_message(
+                role="system",
+                source="android_chat",
+                kind="chat.command_reply",
+                text=reply,
+                device_id=sess.device_id,
+                reply_to_client_msg_id=client_msg_id,
+                is_proactive=False,
+            )
+            return
+        await self._emit_chat_event(sess, client_msg_id=client_msg_id, text=raw_text, attachments=attachments)
+
+    async def _emit_chat_event(
+        self,
+        sess: AndroidDeviceSession,
+        *,
+        client_msg_id: str,
+        text: str,
+        attachments: list[str],
+    ) -> None:
         ev = Event(
             source="android_chat",
             kind="android_chat.message",

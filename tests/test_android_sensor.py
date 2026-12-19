@@ -574,6 +574,42 @@ def test_android_chat_attachments_sync_proactive_and_approval_roundtrip(tmp_path
             assert "agy-pulse 상태" in cmd_reply["text"]
             assert len(emitted) == 0
 
+            # 1b. Slash command `/android status` from Android chat itself must NOT deadlock the WS read loop!
+            await ws.send_json(
+                {
+                    "v": 1,
+                    "type": "chat_send",
+                    "client_msg_id": "c_cmd_and_status",
+                    "text": "/android status",
+                    "timestamp_ms": 1797663000500,
+                }
+            )
+            and_cmd_ack = await ws.recv_json(timeout=2.0)
+            assert and_cmd_ack["type"] == "chat_ack" and and_cmd_ack["status"] == "accepted"
+            # Server sends `command(device.status)` back over the exact same WebSocket
+            dev_cmd = await ws.recv_json(timeout=2.0)
+            assert dev_cmd["type"] == "command" and dev_cmd["action"] == "device.status"
+            await ws.send_json(
+                {
+                    "v": 1,
+                    "type": "command_result",
+                    "command_id": dev_cmd["command_id"],
+                    "ok": True,
+                    "data": {
+                        "battery_pct": 64,
+                        "is_charging": False,
+                        "network_type": "wifi",
+                        "screen_on": True,
+                        "ringer_mode": "vibrate",
+                        "notification_listener_connected": True,
+                        "actions_enabled": False,
+                    },
+                }
+            )
+            and_status_reply = await ws.recv_json(timeout=2.0)
+            assert and_status_reply["type"] == "chat_message"
+            assert "64%" in and_status_reply["text"]
+
             # 2. Chat message with attachment (sanitizes path traversal!)
             raw_bytes = b"hello android attachment"
             await ws.send_json(
