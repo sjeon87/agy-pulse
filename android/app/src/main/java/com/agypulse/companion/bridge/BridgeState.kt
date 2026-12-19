@@ -8,6 +8,11 @@ enum class ConnectionStatus {
     ERROR,
 }
 
+data class TypingIndicatorState(
+    val active: Boolean = false,
+    val label: String = "",
+)
+
 data class BridgeRuntimeState(
     val status: ConnectionStatus = ConnectionStatus.STOPPED,
     val sessionId: String = "",
@@ -16,4 +21,5 @@ data class BridgeRuntimeState(
     val lastConnectedAtMs: Long = 0L,
     val reconnectAttempt: Int = 0,
     val listenerConnected: Boolean = false,
+    val typing: TypingIndicatorState = TypingIndicatorState(),
 )

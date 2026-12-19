@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import fnmatch
@@ -11,6 +13,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import socket
 import time
 from typing import Any
@@ -19,8 +22,8 @@ import uuid
 from agy_pulse import __version__
 from agy_pulse.config import AndroidSensorConfig
 from agy_pulse.sensors.base import EmitFn, Sensor
-from agy_pulse.store import PulseStore
-from agy_pulse.types import Event, Priority, TrustLevel
+from agy_pulse.store import AndroidChatRecord, PulseStore
+from agy_pulse.types import ApprovalRequest, Event, Priority, TrustLevel
 from agy_pulse.ws_server import (
     WebSocketClosed,
     WebSocketConnection,
@@ -33,6 +36,12 @@ from agy_pulse.ws_server import (
 log = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = 1
+
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+ChatCommandHandler = Callable[[str, str, str], Awaitable[str | None]]
+ApprovalDecisionHandler = Callable[[str, bool, str], Awaitable[str]]
+PendingApprovalsProvider = Callable[[], list[ApprovalRequest]]
 
 _PRIORITY_MAP = {
     "low": Priority.LOW,
@@ -80,6 +89,7 @@ class AndroidDeviceSession:
     capabilities: list[dict[str, Any]] = field(default_factory=list)
     context: dict[str, Any] = field(default_factory=dict)
     context_updated_at: str = ""
+    receive_proactive: bool = True
     connected_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     last_seen_monotonic: float = field(default_factory=time.monotonic)
     pending_commands: dict[str, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
@@ -122,10 +132,18 @@ class AndroidSensor(Sensor):
         store: PulseStore,
         *,
         socket_path: Path | None = None,
+        attachments_dir: Path | None = None,
+        on_chat_command: ChatCommandHandler | None = None,
+        on_approval_decision: ApprovalDecisionHandler | None = None,
+        get_pending_approvals: PendingApprovalsProvider | None = None,
     ) -> None:
         self.cfg = cfg
         self.store = store
         self.socket_path = socket_path
+        self.attachments_dir = attachments_dir
+        self.on_chat_command = on_chat_command
+        self.on_approval_decision = on_approval_decision
+        self.get_pending_approvals = get_pending_approvals
         self._emit: EmitFn | None = None
         self._ws_server: asyncio.AbstractServer | None = None
         self._ipc_server: asyncio.AbstractServer | None = None
@@ -407,6 +425,7 @@ class AndroidSensor(Sensor):
             app_version=str(first.get("app_version") or "").strip(),
             sensors=[str(x) for x in (first.get("sensors") or []) if isinstance(x, str)],
             capabilities=[c for c in (first.get("capabilities") or []) if isinstance(c, dict)],
+            receive_proactive=bool(first.get("receive_proactive", True)),
         )
 
         # Replace any stale connection for the same device_id cleanly
@@ -514,14 +533,324 @@ class AndroidSensor(Sensor):
             return
 
         if mtype == "hello":
-            # Allow dynamic capability refresh mid-session
+            # Allow dynamic capability / preference refresh mid-session
             if isinstance(msg.get("sensors"), list):
                 sess.sensors = [str(x) for x in msg["sensors"] if isinstance(x, str)]
             if isinstance(msg.get("capabilities"), list):
                 sess.capabilities = [c for c in msg["capabilities"] if isinstance(c, dict)]
+            if "receive_proactive" in msg:
+                sess.receive_proactive = bool(msg["receive_proactive"])
+            return
+
+        if mtype == "chat_prefs":
+            if "receive_proactive" in msg:
+                sess.receive_proactive = bool(msg["receive_proactive"])
+            return
+
+        if mtype == "chat_send":
+            await self._handle_chat_send(sess, msg)
+            return
+
+        if mtype == "chat_sync":
+            await self._handle_chat_sync(sess, msg)
+            return
+
+        if mtype == "approval_decision":
+            await self._handle_approval_decision(sess, msg)
             return
 
         log.debug("Ignoring unknown Android WS message type=%r from %s", mtype, sess.device_id)
+
+    # --- Chat & Inline Approval handlers ---
+    def _save_chat_attachments(self, raw_attachments: Any) -> tuple[list[str], str | None]:
+        if not isinstance(raw_attachments, list) or not raw_attachments:
+            return [], None
+        if self.attachments_dir is None:
+            return [], "Attachment directory is not configured"
+        max_bytes = max(1, int(self.cfg.max_attachment_mb)) * 1024 * 1024
+        self.attachments_dir.mkdir(parents=True, exist_ok=True)
+
+        saved: list[str] = []
+        total_bytes = 0
+        for idx, item in enumerate(raw_attachments[:6]):
+            if not isinstance(item, dict):
+                continue
+            b64 = str(item.get("data_base64") or "").strip()
+            if not b64:
+                continue
+            try:
+                raw_bytes = base64.b64decode(b64, validate=True)
+            except Exception:
+                return [], f"Invalid base64 encoding in attachment #{idx + 1}"
+            if len(raw_bytes) > max_bytes:
+                return [], f"Attachment exceeds {self.cfg.max_attachment_mb} MB limit"
+            total_bytes += len(raw_bytes)
+            if total_bytes > max_bytes * 2:
+                return [], "Combined attachments exceed size limit"
+
+            raw_name = Path(str(item.get("filename") or f"file_{idx + 1}.bin")).name
+            safe_name = _SAFE_FILENAME_RE.sub("_", raw_name).strip("._")[:80] or f"file_{idx + 1}.bin"
+            dest = self.attachments_dir / f"and_{int(time.time())}_{uuid.uuid4().hex[:6]}_{safe_name}"
+            dest.write_bytes(raw_bytes)
+            saved.append(str(dest))
+        return saved, None
+
+    def _chat_record_to_frame(self, rec: AndroidChatRecord) -> dict[str, Any]:
+        return {
+            "v": PROTOCOL_VERSION,
+            "type": "chat_message",
+            "seq": rec.seq,
+            "message_id": rec.message_id,
+            "client_msg_id": rec.client_msg_id,
+            "role": rec.role,
+            "source": rec.source,
+            "kind": rec.kind,
+            "title": rec.title,
+            "text": rec.text,
+            "reply_to_client_msg_id": rec.reply_to_client_msg_id,
+            "is_proactive": rec.is_proactive,
+            "timestamp_ms": rec.created_at_ms,
+        }
+
+    def _approval_to_frame(self, req: ApprovalRequest) -> dict[str, Any]:
+        return {
+            "v": PROTOCOL_VERSION,
+            "type": "approval_request",
+            "approval_id": req.id,
+            "lane": req.lane,
+            "tool_name": req.tool_name,
+            "summary": req.summary,
+            "reason": req.reason,
+            "turn_source": req.turn_source,
+            "turn_trust": req.turn_trust.value,
+            "timestamp_ms": int(req.created_at.timestamp() * 1000),
+        }
+
+    async def _handle_chat_send(self, sess: AndroidDeviceSession, msg: dict[str, Any]) -> None:
+        client_msg_id = str(msg.get("client_msg_id") or f"cmsg_{uuid.uuid4().hex[:10]}").strip()
+        if not self.cfg.chat_enabled:
+            await sess.ws.send_json(
+                {
+                    "v": PROTOCOL_VERSION,
+                    "type": "chat_ack",
+                    "client_msg_id": client_msg_id,
+                    "status": "rejected",
+                    "error": "Android chat is disabled in daemon config",
+                }
+            )
+            return
+
+        seen_key = f"{sess.device_id}:{client_msg_id}"
+        if self.store.is_seen("android_chat_in", seen_key):
+            await sess.ws.send_json(
+                {
+                    "v": PROTOCOL_VERSION,
+                    "type": "chat_ack",
+                    "client_msg_id": client_msg_id,
+                    "status": "duplicate",
+                }
+            )
+            return
+
+        text = str(msg.get("text") or "").strip()
+        attachments, att_err = self._save_chat_attachments(msg.get("attachments"))
+        if att_err:
+            await sess.ws.send_json(
+                {
+                    "v": PROTOCOL_VERSION,
+                    "type": "chat_ack",
+                    "client_msg_id": client_msg_id,
+                    "status": "rejected",
+                    "error": att_err,
+                }
+            )
+            return
+
+        if not text and not attachments:
+            await sess.ws.send_json(
+                {
+                    "v": PROTOCOL_VERSION,
+                    "type": "chat_ack",
+                    "client_msg_id": client_msg_id,
+                    "status": "rejected",
+                    "error": "Empty message",
+                }
+            )
+            return
+
+        self.store.mark_seen("android_chat_in", seen_key)
+        display_text = text or f"(첨부파일 {len(attachments)}개)"
+        ts_ms = int(msg.get("timestamp_ms") or time.time() * 1000)
+        rec = self.store.add_chat_message(
+            role="user",
+            source="android_chat",
+            kind="chat.user",
+            text=display_text,
+            device_id=sess.device_id,
+            client_msg_id=client_msg_id,
+            is_proactive=False,
+            created_at_ms=ts_ms,
+        )
+        await sess.ws.send_json(
+            {
+                "v": PROTOCOL_VERSION,
+                "type": "chat_ack",
+                "client_msg_id": client_msg_id,
+                "server_msg_id": rec.message_id,
+                "seq": rec.seq,
+                "status": "accepted",
+            }
+        )
+
+        # Handle slash commands immediately without waiting on an active turn
+        if text.startswith("/") and self.on_chat_command is not None:
+            parts = text.split(None, 1)
+            cmd = parts[0].split("@", 1)[0].lower()
+            arg = parts[1].strip() if len(parts) > 1 else ""
+            try:
+                reply = await self.on_chat_command(sess.device_id, cmd, arg)
+            except Exception as exc:
+                log.exception("Android chat command %s failed: %s", cmd, exc)
+                reply = f"⚠️ 명령 실행 오류 ({cmd}): {exc}"
+            if reply is not None:
+                await self.publish_chat_message(
+                    role="system",
+                    source="android_chat",
+                    kind="chat.command_reply",
+                    text=reply,
+                    device_id=sess.device_id,
+                    reply_to_client_msg_id=client_msg_id,
+                    is_proactive=False,
+                )
+                return
+
+        ev = Event(
+            source="android_chat",
+            kind="android_chat.message",
+            title=f"안드로이드 채팅 ({sess.device_name or sess.device_id})",
+            body=text or "(첨부파일을 확인해 주세요)",
+            trust=TrustLevel.TRUSTED,
+            priority=Priority.HIGH,
+            attachments=attachments,
+            payload={"device_id": sess.device_id, "client_msg_id": client_msg_id},
+            reply_device_id=sess.device_id,
+            reply_client_msg_id=client_msg_id,
+            dedupe_key=f"andchat:{sess.device_id}:{client_msg_id}",
+            bypass_triage=True,
+        )
+        if self._emit is not None:
+            await self._emit(ev)
+
+    async def _handle_chat_sync(self, sess: AndroidDeviceSession, msg: dict[str, Any]) -> None:
+        after_seq = int(msg.get("after_seq") or 0)
+        limit = max(1, min(200, int(msg.get("limit") or 100)))
+        include_proactive = bool(msg.get("include_proactive", sess.receive_proactive))
+        sess.receive_proactive = include_proactive
+
+        records = self.store.list_chat_messages_after(
+            after_seq,
+            include_proactive=include_proactive,
+            limit=limit,
+        )
+        for rec in records:
+            try:
+                await sess.ws.send_json(self._chat_record_to_frame(rec))
+            except Exception:
+                return
+
+        if self.get_pending_approvals is not None:
+            for req in self.get_pending_approvals():
+                try:
+                    await sess.ws.send_json(self._approval_to_frame(req))
+                except Exception:
+                    return
+
+    async def _handle_approval_decision(self, sess: AndroidDeviceSession, msg: dict[str, Any]) -> None:
+        approval_id = str(msg.get("approval_id") or "").strip()
+        approved = bool(msg.get("approved", False))
+        if not approval_id or self.on_approval_decision is None:
+            return
+        actor = f"android:{sess.device_name or sess.device_id}"
+        result_msg = await self.on_approval_decision(approval_id, approved, actor)
+        log.info("Android approval decision %s approved=%s -> %s", approval_id, approved, result_msg)
+
+    async def publish_chat_message(
+        self,
+        *,
+        role: str,
+        source: str,
+        kind: str,
+        text: str,
+        title: str = "",
+        device_id: str | None = None,
+        reply_to_client_msg_id: str | None = None,
+        is_proactive: bool = False,
+    ) -> AndroidChatRecord:
+        """Persist a chat/proactive message and push it over live WebSocket sessions."""
+        rec = self.store.add_chat_message(
+            role=role,
+            source=source,
+            kind=kind,
+            title=title,
+            text=text,
+            device_id=device_id,
+            reply_to_client_msg_id=reply_to_client_msg_id,
+            is_proactive=is_proactive,
+        )
+        frame = self._chat_record_to_frame(rec)
+        targets = (
+            [self._sessions[device_id]]
+            if device_id and device_id in self._sessions
+            else list(self._sessions.values())
+        )
+        for sess in targets:
+            if is_proactive and not sess.receive_proactive:
+                continue
+            try:
+                await sess.ws.send_json(frame)
+            except Exception as exc:
+                log.debug("Failed to push chat_message to %s: %s", sess.device_id, exc)
+        return rec
+
+    async def send_typing(self, active: bool, label: str = "", *, device_id: str | None = None) -> None:
+        frame = {
+            "v": PROTOCOL_VERSION,
+            "type": "chat_typing",
+            "active": active,
+            "label": label,
+        }
+        targets = (
+            [self._sessions[device_id]]
+            if device_id and device_id in self._sessions
+            else list(self._sessions.values())
+        )
+        for sess in targets:
+            try:
+                await sess.ws.send_json(frame)
+            except Exception:
+                pass
+
+    async def broadcast_approval_request(self, req: ApprovalRequest) -> None:
+        frame = self._approval_to_frame(req)
+        for sess in list(self._sessions.values()):
+            try:
+                await sess.ws.send_json(frame)
+            except Exception as exc:
+                log.debug("Failed to push approval_request to %s: %s", sess.device_id, exc)
+
+    async def broadcast_approval_resolved(self, req: ApprovalRequest, approved: bool, reason: str) -> None:
+        frame = {
+            "v": PROTOCOL_VERSION,
+            "type": "approval_resolved",
+            "approval_id": req.id,
+            "approved": approved,
+            "reason": reason,
+        }
+        for sess in list(self._sessions.values()):
+            try:
+                await sess.ws.send_json(frame)
+            except Exception as exc:
+                log.debug("Failed to push approval_resolved to %s: %s", sess.device_id, exc)
 
     async def _process_android_event(self, sess: AndroidDeviceSession, event_id: str, msg: dict[str, Any]) -> str:
         raw_kind = str(msg.get("kind") or "unknown").strip()

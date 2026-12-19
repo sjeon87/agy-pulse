@@ -50,6 +50,8 @@ class Event:
     attachments: list[str] = field(default_factory=list)
     reply_chat_id: str | None = None
     reply_to_message_id: int | None = None
+    reply_device_id: str | None = None
+    reply_client_msg_id: str | None = None
     dedupe_key: str | None = None
     bypass_triage: bool = False
     id: str = field(default_factory=lambda: f"evt_{uuid.uuid4().hex[:12]}")

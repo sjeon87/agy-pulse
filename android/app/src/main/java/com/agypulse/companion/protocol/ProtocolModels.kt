@@ -7,6 +7,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -77,6 +78,14 @@ data class DeviceContextSnapshot(
     @SerialName("active_notification_count") val activeNotificationCount: Int = 0,
 )
 
+@Serializable
+data class ChatAttachmentPayload(
+    val filename: String,
+    @SerialName("mime_type") val mimeType: String,
+    @SerialName("data_base64") val dataBase64: String,
+    @SerialName("size_bytes") val sizeBytes: Long = 0L,
+)
+
 data class IncomingCommand(
     val commandId: String,
     val action: String,
@@ -98,6 +107,50 @@ sealed interface IncomingServerFrame {
 
     data class Command(val command: IncomingCommand) : IncomingServerFrame
 
+    data class ChatAck(
+        val clientMsgId: String,
+        val serverMsgId: String,
+        val seq: Long,
+        val status: String,
+        val error: String = "",
+    ) : IncomingServerFrame
+
+    data class ChatMessage(
+        val seq: Long,
+        val messageId: String,
+        val clientMsgId: String?,
+        val role: String,
+        val source: String,
+        val kind: String,
+        val title: String,
+        val text: String,
+        val replyToClientMsgId: String?,
+        val isProactive: Boolean,
+        val timestampMs: Long,
+    ) : IncomingServerFrame
+
+    data class ChatTyping(
+        val active: Boolean,
+        val label: String,
+    ) : IncomingServerFrame
+
+    data class ApprovalRequestFrame(
+        val approvalId: String,
+        val lane: String,
+        val toolName: String,
+        val summary: String,
+        val reason: String,
+        val turnSource: String,
+        val turnTrust: String,
+        val timestampMs: Long,
+    ) : IncomingServerFrame
+
+    data class ApprovalResolvedFrame(
+        val approvalId: String,
+        val approved: Boolean,
+        val reason: String,
+    ) : IncomingServerFrame
+
     data class Ping(val tsMs: Long) : IncomingServerFrame
     data class Pong(val tsMs: Long) : IncomingServerFrame
     data class Unknown(val type: String) : IncomingServerFrame
@@ -114,6 +167,7 @@ object ProtocolCodec {
         appVersion: String,
         sensors: List<String>,
         capabilities: List<CapabilitySpec>,
+        receiveProactive: Boolean = true,
     ): String {
         val obj = buildJsonObject {
             put("v", ProtocolConstants.VERSION)
@@ -124,6 +178,7 @@ object ProtocolCodec {
             put("android_version", androidVersion)
             put("sdk_int", sdkInt)
             put("app_version", appVersion)
+            put("receive_proactive", receiveProactive)
             put("sensors", buildJsonArray { sensors.forEach { add(JsonPrimitive(it)) } })
             put(
                 "capabilities",
@@ -207,6 +262,61 @@ object ProtocolCodec {
         return obj.toString()
     }
 
+    fun encodeChatSend(
+        clientMsgId: String,
+        deviceId: String,
+        text: String,
+        attachments: List<ChatAttachmentPayload>,
+        timestampMs: Long,
+    ): String {
+        val obj = buildJsonObject {
+            put("v", ProtocolConstants.VERSION)
+            put("type", "chat_send")
+            put("client_msg_id", clientMsgId)
+            put("device_id", deviceId)
+            put("text", text)
+            put("timestamp_ms", timestampMs)
+            if (attachments.isNotEmpty()) {
+                put(
+                    "attachments",
+                    buildJsonArray {
+                        attachments.forEach { att ->
+                            add(
+                                buildJsonObject {
+                                    put("filename", att.filename)
+                                    put("mime_type", att.mimeType)
+                                    put("data_base64", att.dataBase64)
+                                },
+                            )
+                        }
+                    },
+                )
+            }
+        }
+        return obj.toString()
+    }
+
+    fun encodeChatSync(afterSeq: Long, includeProactive: Boolean, limit: Int = 100): String = buildJsonObject {
+        put("v", ProtocolConstants.VERSION)
+        put("type", "chat_sync")
+        put("after_seq", afterSeq)
+        put("include_proactive", includeProactive)
+        put("limit", limit)
+    }.toString()
+
+    fun encodeChatPrefs(receiveProactive: Boolean): String = buildJsonObject {
+        put("v", ProtocolConstants.VERSION)
+        put("type", "chat_prefs")
+        put("receive_proactive", receiveProactive)
+    }.toString()
+
+    fun encodeApprovalDecision(approvalId: String, approved: Boolean): String = buildJsonObject {
+        put("v", ProtocolConstants.VERSION)
+        put("type", "approval_decision")
+        put("approval_id", approvalId)
+        put("approved", approved)
+    }.toString()
+
     fun encodePing(tsMs: Long): String = buildJsonObject {
         put("v", ProtocolConstants.VERSION)
         put("type", "ping")
@@ -241,6 +351,50 @@ object ProtocolCodec {
                     params = obj["params"] as? JsonObject ?: buildJsonObject {},
                     timeoutMs = obj["timeout_ms"]?.jsonPrimitive?.longOrNull ?: 15_000L,
                 ),
+            )
+
+            "chat_ack" -> IncomingServerFrame.ChatAck(
+                clientMsgId = obj["client_msg_id"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                serverMsgId = obj["server_msg_id"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                seq = obj["seq"]?.jsonPrimitive?.longOrNull ?: 0L,
+                status = obj["status"]?.jsonPrimitive?.contentOrNull ?: "accepted",
+                error = obj["error"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            )
+
+            "chat_message" -> IncomingServerFrame.ChatMessage(
+                seq = obj["seq"]?.jsonPrimitive?.longOrNull ?: 0L,
+                messageId = obj["message_id"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                clientMsgId = obj["client_msg_id"]?.jsonPrimitive?.contentOrNull,
+                role = obj["role"]?.jsonPrimitive?.contentOrNull ?: "assistant",
+                source = obj["source"]?.jsonPrimitive?.contentOrNull ?: "android_chat",
+                kind = obj["kind"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                title = obj["title"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                text = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                replyToClientMsgId = obj["reply_to_client_msg_id"]?.jsonPrimitive?.contentOrNull,
+                isProactive = obj["is_proactive"]?.jsonPrimitive?.booleanOrNull ?: false,
+                timestampMs = obj["timestamp_ms"]?.jsonPrimitive?.longOrNull ?: System.currentTimeMillis(),
+            )
+
+            "chat_typing" -> IncomingServerFrame.ChatTyping(
+                active = obj["active"]?.jsonPrimitive?.booleanOrNull ?: false,
+                label = obj["label"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            )
+
+            "approval_request" -> IncomingServerFrame.ApprovalRequestFrame(
+                approvalId = obj["approval_id"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                lane = obj["lane"]?.jsonPrimitive?.contentOrNull ?: "main",
+                toolName = obj["tool_name"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                summary = obj["summary"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                reason = obj["reason"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                turnSource = obj["turn_source"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                turnTrust = obj["turn_trust"]?.jsonPrimitive?.contentOrNull ?: "untrusted",
+                timestampMs = obj["timestamp_ms"]?.jsonPrimitive?.longOrNull ?: System.currentTimeMillis(),
+            )
+
+            "approval_resolved" -> IncomingServerFrame.ApprovalResolvedFrame(
+                approvalId = obj["approval_id"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                approved = obj["approved"]?.jsonPrimitive?.booleanOrNull ?: false,
+                reason = obj["reason"]?.jsonPrimitive?.contentOrNull.orEmpty(),
             )
 
             "ping" -> IncomingServerFrame.Ping(

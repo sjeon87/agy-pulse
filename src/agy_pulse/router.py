@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 from agy_pulse.agy_pipe import AgyPipeError, BasePipeWorker
 from agy_pulse.config import PulseConfig
 from agy_pulse.security import redact_secrets
+from agy_pulse.sensors.android import AndroidSensor
 from agy_pulse.store import DigestItem, PulseStore
 from agy_pulse.telegram import TelegramClient
 from agy_pulse.types import (
@@ -111,12 +112,13 @@ def format_triage_prompt(ev: Event, tz_name: str) -> str:
 def format_main_prompt(ev: Event, tz_name: str, *, triage: TriageResult | None = None) -> str:
     now_local = datetime.now(ZoneInfo(tz_name)).strftime("%Y-%m-%d %H:%M %Z")
 
-    if ev.source == "telegram":
+    if ev.source in ("telegram", "android_chat"):
         att_block = ""
         if ev.attachments:
             lines = "\n".join(f"- {p}" for p in ev.attachments)
             att_block = f"\n\n[첨부 파일 경로]\n{lines}"
-        return f"[텔레그램 사용자 메시지 | {now_local}]\n{ev.body}{att_block}"
+        label = "텔레그램 사용자 메시지" if ev.source == "telegram" else "안드로이드 채팅 사용자 메시지"
+        return f"[{label} | {now_local}]\n{ev.body}{att_block}"
 
     if ev.trust == TrustLevel.UNTRUSTED:
         triage_block = ""
@@ -175,14 +177,31 @@ class EventRouter:
         telegram: TelegramClient,
         main_pipe: BasePipeWorker,
         triage_pipe: BasePipeWorker | None,
+        android_sensor: AndroidSensor | None = None,
     ) -> None:
         self.cfg = cfg
         self.store = store
         self.telegram = telegram
         self.main_pipe = main_pipe
         self.triage_pipe = triage_pipe
+        self.android_sensor = android_sensor
         self.triage_enabled = cfg.agy.triage_enabled and triage_pipe is not None
         self._dedupe_cache: dict[str, float] = {}
+
+    async def _push_proactive_android(self, *, source: str, kind: str, title: str, text: str) -> None:
+        if self.android_sensor is None or not self.cfg.android.enabled or not self.cfg.android.push_proactive_to_android:
+            return
+        try:
+            await self.android_sensor.publish_chat_message(
+                role="proactive",
+                source=source,
+                kind=kind,
+                title=title,
+                text=text,
+                is_proactive=True,
+            )
+        except Exception as exc:
+            log.debug("Failed to push proactive alert to Android: %s", exc)
 
     def _is_duplicate(self, key: str | None) -> bool:
         if not key:
@@ -213,6 +232,7 @@ class EventRouter:
                 self.store.add_digest_item(ev.source, ev.kind, ev.title, ev.body, urgency="normal")
                 return None
             await self.telegram.send_message(msg, chat_id=ev.reply_chat_id)
+            await self._push_proactive_android(source=ev.source, kind=ev.kind, title=ev.title, text=msg)
             return msg
 
         # 2. Scheduled or user-triggered digest briefing
@@ -224,7 +244,7 @@ class EventRouter:
             self.triage_enabled
             and self.triage_pipe is not None
             and not ev.bypass_triage
-            and ev.source not in ("telegram", "schedule")
+            and ev.source not in ("telegram", "android_chat", "schedule")
         )
         triage_res: TriageResult | None = None
         if use_triage:
@@ -248,6 +268,7 @@ class EventRouter:
                 warn = "\n⚠️ 의심스러운 프롬프트 인젝션 문구가 감지되었습니다." if triage_res.injection_suspected else ""
                 text = f"{icon} [{ev.source}] {triage_res.summary}{warn}"
                 await self.telegram.send_message(text, chat_id=ev.reply_chat_id)
+                await self._push_proactive_android(source=ev.source, kind=ev.kind, title=ev.title, text=text)
                 return text
 
         # 4. Run on Main Persistent Pipe
@@ -292,16 +313,33 @@ class EventRouter:
             reply_chat_id=ev.reply_chat_id,
         )
 
+        is_android_chat = ev.source == "android_chat"
         show_typing = self.cfg.router.send_typing_action and (ev.source == "telegram" or ev.reply_chat_id is not None)
-        async with self.telegram.typing_indicator(chat_id=ev.reply_chat_id, enabled=show_typing):
-            try:
-                res = await self.main_pipe.send_turn(prompt, turn_context=ctx)
-            except AgyPipeError as exc:
-                err_msg = f"⚠️ Agy 메인 파이프 오류: {exc}"
-                self.store.audit("main.error", ev.source, str(exc))
-                if ev.source == "telegram" or ev.priority >= Priority.HIGH:
-                    await self.telegram.send_message(err_msg, chat_id=ev.reply_chat_id, reply_to_message_id=ev.reply_to_message_id)
-                return err_msg
+        if is_android_chat and self.android_sensor is not None:
+            await self.android_sensor.send_typing(True, "생각 중…", device_id=ev.reply_device_id)
+        try:
+            async with self.telegram.typing_indicator(chat_id=ev.reply_chat_id, enabled=show_typing):
+                try:
+                    res = await self.main_pipe.send_turn(prompt, turn_context=ctx)
+                except AgyPipeError as exc:
+                    err_msg = f"⚠️ Agy 메인 파이프 오류: {exc}"
+                    self.store.audit("main.error", ev.source, str(exc))
+                    if is_android_chat and self.android_sensor is not None:
+                        await self.android_sensor.publish_chat_message(
+                            role="system",
+                            source="android_chat",
+                            kind="chat.error",
+                            text=err_msg,
+                            device_id=ev.reply_device_id,
+                            reply_to_client_msg_id=ev.reply_client_msg_id,
+                            is_proactive=False,
+                        )
+                    elif ev.source == "telegram" or ev.priority >= Priority.HIGH:
+                        await self.telegram.send_message(err_msg, chat_id=ev.reply_chat_id, reply_to_message_id=ev.reply_to_message_id)
+                    return err_msg
+        finally:
+            if is_android_chat and self.android_sensor is not None:
+                await self.android_sensor.send_typing(False, "", device_id=ev.reply_device_id)
 
         self.store.audit(
             "main.turn",
@@ -317,7 +355,17 @@ class EventRouter:
 
         if res.status != "SUCCESS":
             err_msg = f"⚠️ Agy 턴 실패 ({res.status}): {res.error or '알 수 없는 오류'}"
-            if ev.source == "telegram" or ev.priority >= Priority.HIGH:
+            if is_android_chat and self.android_sensor is not None:
+                await self.android_sensor.publish_chat_message(
+                    role="system",
+                    source="android_chat",
+                    kind="chat.error",
+                    text=err_msg,
+                    device_id=ev.reply_device_id,
+                    reply_to_client_msg_id=ev.reply_client_msg_id,
+                    is_proactive=False,
+                )
+            elif ev.source == "telegram" or ev.priority >= Priority.HIGH:
                 await self.telegram.send_message(err_msg, chat_id=ev.reply_chat_id, reply_to_message_id=ev.reply_to_message_id)
             return err_msg
 
@@ -326,8 +374,23 @@ class EventRouter:
             safe_resp, redacted_labels = redact_secrets(res.response)
             if redacted_labels:
                 self.store.audit("output.redacted", ev.source, f"Redacted {', '.join(redacted_labels)}", {"labels": redacted_labels})
-            # Quiet hours only suppress proactive non-critical alerts, never direct Telegram replies
-            if ev.source != "telegram" and is_quiet_hours(self.cfg) and ev.priority < Priority.CRITICAL:
+
+            if is_android_chat:
+                if self.android_sensor is not None:
+                    await self.android_sensor.publish_chat_message(
+                        role="assistant",
+                        source="android_chat",
+                        kind="chat.reply",
+                        text=safe_resp,
+                        device_id=ev.reply_device_id,
+                        reply_to_client_msg_id=ev.reply_client_msg_id,
+                        is_proactive=False,
+                    )
+                if self.cfg.android.mirror_chat_to_telegram:
+                    await self.telegram.send_message(f"📱 [Android 채팅 응답]\n{safe_resp}")
+                sent = safe_resp
+            elif ev.source != "telegram" and is_quiet_hours(self.cfg) and ev.priority < Priority.CRITICAL:
+                # Quiet hours only suppress proactive non-critical alerts, never direct replies
                 self.store.add_digest_item(ev.source, ev.kind, ev.title, safe_resp[:500], urgency="normal")
             else:
                 await self.telegram.send_message(
@@ -335,12 +398,25 @@ class EventRouter:
                     chat_id=ev.reply_chat_id,
                     reply_to_message_id=ev.reply_to_message_id,
                 )
+                if ev.source != "telegram":
+                    await self._push_proactive_android(
+                        source=ev.source,
+                        kind=ev.kind,
+                        title=ev.title,
+                        text=safe_resp,
+                    )
                 sent = safe_resp
 
         await self._maybe_rollover_main()
         return sent
 
-    async def run_digest_briefing(self, *, custom_prompt: str = "", reply_chat_id: str | None = None) -> str | None:
+    async def run_digest_briefing(
+        self,
+        *,
+        custom_prompt: str = "",
+        reply_chat_id: str | None = None,
+        reply_device_id: str | None = None,
+    ) -> str | None:
         items = self.store.pop_digest_items(limit=50)
         if not items and not custom_prompt.strip():
             return None
@@ -357,7 +433,24 @@ class EventRouter:
         res = await self.main_pipe.send_turn(prompt, turn_context=ctx)
         if res.status == "SUCCESS" and not is_silent_response(res.response):
             safe_resp, _ = redact_secrets(res.response)
-            await self.telegram.send_message(safe_resp, chat_id=reply_chat_id)
+            if reply_device_id and self.android_sensor is not None:
+                await self.android_sensor.publish_chat_message(
+                    role="assistant",
+                    source="schedule",
+                    kind="schedule.digest",
+                    title="📰 다이제스트 브리핑",
+                    text=safe_resp,
+                    device_id=reply_device_id,
+                    is_proactive=False,
+                )
+            else:
+                await self.telegram.send_message(safe_resp, chat_id=reply_chat_id)
+                await self._push_proactive_android(
+                    source="schedule",
+                    kind="schedule.digest",
+                    title="📰 다이제스트 브리핑",
+                    text=safe_resp,
+                )
             return safe_resp
         return None
 

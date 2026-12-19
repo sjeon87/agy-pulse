@@ -43,6 +43,7 @@ fun SettingsScreen(
     healthTestStatus: String?,
     onSaveConnection: (url: String, token: String, deviceName: String) -> Unit,
     onTestHealth: (url: String, token: String) -> Unit,
+    onToggleProactiveAlerts: (Boolean) -> Unit,
     onUpdateSettings: ((BridgeSettings) -> BridgeSettings) -> Unit,
 ) {
     var serverUrl by remember(settings.serverUrl) { mutableStateOf(settings.serverUrl) }
@@ -203,6 +204,25 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                     )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("채팅에서 프로액티브 알림 수신", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "이메일·캘린더·알림 브리핑을 앱 채팅 타임라인에서도 함께 수신",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = settings.receiveProactiveAlerts,
+                            onCheckedChange = onToggleProactiveAlerts,
+                        )
+                    }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),

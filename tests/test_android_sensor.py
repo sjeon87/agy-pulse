@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from pathlib import Path
 from urllib import request as urlrequest
@@ -14,6 +15,7 @@ from agy_pulse.config import AndroidSensorConfig, PolicyConfig, PulseConfig, loa
 from agy_pulse.daemon import PulseDaemon
 from agy_pulse.doctor import run_doctor
 from agy_pulse.policy import PolicyEngine
+from agy_pulse.router import EventRouter
 from agy_pulse.sensors.android import (
     PROTOCOL_VERSION,
     AndroidCommandError,
@@ -21,7 +23,8 @@ from agy_pulse.sensors.android import (
     call_android_ipc,
 )
 from agy_pulse.store import PulseStore
-from agy_pulse.types import ActiveTurnContext, Event, Priority, TrustLevel
+from agy_pulse.telegram import TelegramClient
+from agy_pulse.types import ActiveTurnContext, Event, Priority, TrustLevel, TurnResult
 from agy_pulse.ws_server import OP_CONT, OP_TEXT, WebSocketError, compute_ws_accept, connect_websocket, encode_ws_frame
 
 
@@ -480,3 +483,216 @@ vip_packages = ["com.kakao.talk"]
             daemon.store.close()
 
     asyncio.run(_check_daemon())
+
+
+def test_android_chat_attachments_sync_proactive_and_approval_roundtrip(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("TEST_CHAT_TOKEN", "chat-secret-token-12345")
+
+    class _FakeMainPipe:
+        backend = "agy"
+        model = "fake"
+        is_running = True
+        turns_in_session = 0
+        last_step_input_tokens = 0
+        active_turn = None
+
+        def pause_watchdog(self) -> None:
+            pass
+
+        def resume_watchdog(self) -> None:
+            pass
+
+        def status_dict(self) -> dict:
+            return {
+                "running": True,
+                "backend": self.backend,
+                "model": self.model,
+                "turns_in_session": self.turns_in_session,
+                "cumulative_cache_read_tokens": 0,
+                "conversation_id": "conv_1",
+            }
+
+        async def send_turn(self, prompt: str, *, turn_context: ActiveTurnContext, timeout: float | None = None) -> TurnResult:
+            self.turns_in_session += 1
+            return TurnResult(
+                conversation_id="conv_1",
+                status="SUCCESS",
+                response=f"안드로이드 응답 완료 ({turn_context.source})",
+            )
+
+    async def _run() -> None:
+        cfg = PulseConfig(home_dir=tmp_path / "pulse")
+        cfg.telegram.enabled = False
+        cfg.android.enabled = True
+        cfg.android.host = "127.0.0.1"
+        cfg.android.port = 0
+        cfg.android.token_env = "TEST_CHAT_TOKEN"
+
+        daemon = PulseDaemon(cfg)
+        fake_pipe = _FakeMainPipe()
+        daemon.main_pipe = fake_pipe  # type: ignore[assignment]
+        daemon.router = EventRouter(
+            cfg=cfg,
+            store=daemon.store,
+            telegram=TelegramClient(cfg.telegram, store=daemon.store, attachments_dir=daemon.main_ws / "inbox" / "attachments"),
+            main_pipe=fake_pipe,  # type: ignore[arg-type]
+            triage_pipe=None,
+            android_sensor=daemon.android_sensor,
+        )
+
+        emitted: list[Event] = []
+
+        async def _emit(ev: Event) -> None:
+            emitted.append(ev)
+
+        await daemon.android_sensor.start(_emit)
+        ws = await connect_websocket(
+            "127.0.0.1",
+            daemon.android_sensor.bound_port,
+            "/ws",
+            headers={"Authorization": "Bearer chat-secret-token-12345"},
+        )
+        try:
+            await ws.send_json(_hello_payload("s25u-chat", "Galaxy S25 Ultra"))
+            ack = await ws.recv_json(timeout=5.0)
+            assert ack["type"] == "hello_ack"
+
+            # 1. Slash command `/status` handled immediately without queueing
+            await ws.send_json(
+                {
+                    "v": 1,
+                    "type": "chat_send",
+                    "client_msg_id": "c_cmd_1",
+                    "text": "/status",
+                    "timestamp_ms": 1797663000000,
+                }
+            )
+            cmd_ack = await ws.recv_json(timeout=5.0)
+            assert cmd_ack["type"] == "chat_ack" and cmd_ack["status"] == "accepted"
+            cmd_reply = await ws.recv_json(timeout=5.0)
+            assert cmd_reply["type"] == "chat_message" and cmd_reply["role"] == "system"
+            assert "agy-pulse 상태" in cmd_reply["text"]
+            assert len(emitted) == 0
+
+            # 2. Chat message with attachment (sanitizes path traversal!)
+            raw_bytes = b"hello android attachment"
+            await ws.send_json(
+                {
+                    "v": 1,
+                    "type": "chat_send",
+                    "client_msg_id": "c_msg_1",
+                    "text": "첨부 파일 봐줘",
+                    "attachments": [
+                        {
+                            "filename": "../../.env/note.txt",
+                            "mime_type": "text/plain",
+                            "data_base64": base64.b64encode(raw_bytes).decode("ascii"),
+                        }
+                    ],
+                    "timestamp_ms": 1797663001000,
+                }
+            )
+            msg_ack = await ws.recv_json(timeout=5.0)
+            assert msg_ack["type"] == "chat_ack" and msg_ack["status"] == "accepted"
+            assert len(emitted) == 1
+            ev = emitted[0]
+            assert ev.source == "android_chat"
+            assert ev.trust == TrustLevel.TRUSTED
+            assert ev.bypass_triage is True
+            assert len(ev.attachments) == 1
+            saved_path = Path(ev.attachments[0])
+            assert saved_path.is_file()
+            assert saved_path.read_bytes() == raw_bytes
+            assert saved_path.parent == daemon.main_ws / "inbox" / "attachments"
+
+            # Duplicate replay gets status=duplicate
+            await ws.send_json(
+                {
+                    "v": 1,
+                    "type": "chat_send",
+                    "client_msg_id": "c_msg_1",
+                    "text": "첨부 파일 봐줘",
+                }
+            )
+            dup = await ws.recv_json(timeout=5.0)
+            assert dup["type"] == "chat_ack" and dup["status"] == "duplicate"
+
+            # 3. Route emitted chat event -> typing(True), assistant reply, typing(False)
+            await daemon.router.handle_event(ev)
+            frames = [await ws.recv_json(timeout=5.0) for _ in range(3)]
+            types = [f["type"] for f in frames]
+            assert "chat_typing" in types and "chat_message" in types
+            assistant_msg = next(f for f in frames if f["type"] == "chat_message")
+            assert assistant_msg["role"] == "assistant"
+            assert assistant_msg["reply_to_client_msg_id"] == "c_msg_1"
+            assert "안드로이드 응답 완료" in assistant_msg["text"]
+            last_seq = assistant_msg["seq"]
+
+            # 4. Proactive alert pushed to Android; respects chat_prefs(receive_proactive=False)
+            await daemon.router.handle_event(
+                Event(
+                    source="schedule",
+                    kind="schedule.notify",
+                    title="약 먹기",
+                    body="오후 4시 알림",
+                    trust=TrustLevel.TRUSTED,
+                )
+            )
+            pro_msg = await ws.recv_json(timeout=5.0)
+            assert pro_msg["type"] == "chat_message" and pro_msg["is_proactive"] is True
+            assert "약 먹기" in pro_msg["text"]
+
+            # 5. Live tool approval round-trip: HookServer -> Android approval_request -> approval_decision -> resolved!
+            daemon.main_pipe.active_turn = ActiveTurnContext(
+                lane="main",
+                turn_id="t_chat",
+                source="android_chat",
+                kind="android_chat.message",
+                trust=TrustLevel.TRUSTED,
+                summary="reply",
+            )
+            eval_task = asyncio.create_task(
+                daemon.hook_server.evaluate_and_approve(
+                    lane="main",
+                    tool_name="run_command",
+                    tool_args={"CommandLine": 'agy-pulse android dismiss --key "k1"'},
+                )
+            )
+            # Receive approval_request + typing update
+            req_frame = None
+            for _ in range(3):
+                f = await ws.recv_json(timeout=5.0)
+                if f["type"] == "approval_request":
+                    req_frame = f
+                    break
+            assert req_frame is not None
+            approval_id = req_frame["approval_id"]
+
+            await ws.send_json({"v": 1, "type": "approval_decision", "approval_id": approval_id, "approved": True})
+            decision = await asyncio.wait_for(eval_task, timeout=5.0)
+            assert decision["decision"] == "auto_approve"
+
+            res_frame = None
+            for _ in range(3):
+                f = await ws.recv_json(timeout=5.0)
+                if f["type"] == "approval_resolved":
+                    res_frame = f
+                    break
+            assert res_frame is not None
+            assert res_frame["approval_id"] == approval_id and res_frame["approved"] is True
+
+            # 6. chat_sync replays messages after `last_seq`
+            await ws.send_json({"v": 1, "type": "chat_sync", "after_seq": last_seq, "include_proactive": True})
+            synced = None
+            for _ in range(4):
+                f = await ws.recv_json(timeout=5.0)
+                if f["type"] == "chat_message":
+                    synced = f
+                    break
+            assert synced is not None and synced["seq"] > last_seq
+        finally:
+            await ws.close()
+            await daemon.android_sensor.stop()
+            daemon.store.close()
+
+    asyncio.run(_run())

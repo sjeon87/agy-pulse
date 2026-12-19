@@ -27,6 +27,8 @@ data class BridgeSettings(
     val batteryAlertEnabled: Boolean = true,
     val lowBatteryThreshold: Int = 15,
     val startOnBoot: Boolean = true,
+    val receiveProactiveAlerts: Boolean = true,
+    val lastSyncedChatSeq: Long = 0L,
 ) {
     fun shouldForwardPackage(packageName: String): Boolean {
         if (packageName.isBlank()) return false
@@ -126,7 +128,14 @@ class SettingsRepository(context: Context) {
             batteryAlertEnabled = prefs.getBoolean(KEY_BATTERY_ALERT, true),
             lowBatteryThreshold = prefs.getInt(KEY_LOW_BATTERY_THRESHOLD, 15).coerceIn(5, 50),
             startOnBoot = prefs.getBoolean(KEY_START_ON_BOOT, true),
+            receiveProactiveAlerts = prefs.getBoolean(KEY_RECEIVE_PROACTIVE, true),
+            lastSyncedChatSeq = prefs.getLong(KEY_LAST_CHAT_SEQ, 0L),
         )
+    }
+
+    fun advanceLastSyncedChatSeq(seq: Long) {
+        if (seq <= _settings.value.lastSyncedChatSeq) return
+        update { cur -> if (seq > cur.lastSyncedChatSeq) cur.copy(lastSyncedChatSeq = seq) else cur }
     }
 
     fun update(transform: (BridgeSettings) -> BridgeSettings) {
@@ -151,6 +160,8 @@ class SettingsRepository(context: Context) {
             .putBoolean(KEY_BATTERY_ALERT, s.batteryAlertEnabled)
             .putInt(KEY_LOW_BATTERY_THRESHOLD, s.lowBatteryThreshold.coerceIn(5, 50))
             .putBoolean(KEY_START_ON_BOOT, s.startOnBoot)
+            .putBoolean(KEY_RECEIVE_PROACTIVE, s.receiveProactiveAlerts)
+            .putLong(KEY_LAST_CHAT_SEQ, s.lastSyncedChatSeq)
             .apply()
     }
 
@@ -170,5 +181,7 @@ class SettingsRepository(context: Context) {
         private const val KEY_BATTERY_ALERT = "battery_alert"
         private const val KEY_LOW_BATTERY_THRESHOLD = "low_battery_threshold"
         private const val KEY_START_ON_BOOT = "start_on_boot"
+        private const val KEY_RECEIVE_PROACTIVE = "receive_proactive_alerts"
+        private const val KEY_LAST_CHAT_SEQ = "last_synced_chat_seq"
     }
 }

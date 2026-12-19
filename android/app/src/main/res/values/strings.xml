@@ -4,4 +4,6 @@
     <string name="notification_listener_label">agy-pulse 알림 센서</string>
     <string name="bridge_channel_name">agy-pulse 브리지 연결</string>
     <string name="bridge_channel_desc">agy-pulse 데몬과의 상시 WebSocket 연결 상태 알림</string>
+    <string name="chat_channel_name">agy-pulse 채팅 및 승인 알림</string>
+    <string name="chat_channel_desc">에이전트 응답, 프로액티브 알림 및 도구 실행 승인 요청</string>
 </resources>

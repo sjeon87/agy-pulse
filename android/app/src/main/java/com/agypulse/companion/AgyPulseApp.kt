@@ -1,9 +1,16 @@
 package com.agypulse.companion
 
+import android.Manifest
 import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.agypulse.companion.action.ActionExecutionContext
 import com.agypulse.companion.action.ActionRegistry
 import com.agypulse.companion.bridge.PulseBridgeCoordinator
@@ -11,6 +18,8 @@ import com.agypulse.companion.data.SettingsRepository
 import com.agypulse.companion.data.db.PulseDatabase
 import com.agypulse.companion.sensor.DeviceStateMonitor
 import com.agypulse.companion.sensor.PulseNotificationListener
+import com.agypulse.companion.ui.MainActivity
+import java.util.concurrent.atomic.AtomicInteger
 
 class AgyPulseApp : Application() {
 
@@ -29,6 +38,8 @@ class AgyPulseApp : Application() {
     lateinit var bridgeCoordinator: PulseBridgeCoordinator
         private set
 
+    private val chatNotifSeq = AtomicInteger(2000)
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannels()
@@ -41,6 +52,8 @@ class AgyPulseApp : Application() {
             settingsRepository = settingsRepository,
             queuedEventDao = database.queuedEventDao(),
             activityLogDao = database.activityLogDao(),
+            chatMessageDao = database.chatMessageDao(),
+            chatOutboxDao = database.chatOutboxDao(),
             actionRegistry = actionRegistry,
             actionContextProvider = {
                 ActionExecutionContext(
@@ -48,6 +61,9 @@ class AgyPulseApp : Application() {
                     deviceStatusProvider = deviceStateMonitor,
                     notifications = PulseNotificationListener.liveController,
                 )
+            },
+            onBackgroundNotification = { title, body, isApproval ->
+                postChatNotification(title, body, isApproval)
             },
         )
 
@@ -75,9 +91,38 @@ class AgyPulseApp : Application() {
         deviceStateMonitor.refresh(forcePush = true)
     }
 
+    private fun postChatNotification(title: String, body: String, isApproval: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val intent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pending = PendingIntent.getActivity(
+            this,
+            if (isApproval) 201 else 200,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notif = NotificationCompat.Builder(this, CHAT_ALERTS_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_pulse_status)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setAutoCancel(true)
+            .setPriority(if (isApproval) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
+            .setContentIntent(pending)
+            .build()
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.notify(chatNotifSeq.incrementAndGet(), notif)
+    }
+
     private fun createNotificationChannels() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val channel = NotificationChannel(
+        val bridgeChannel = NotificationChannel(
             BRIDGE_CHANNEL_ID,
             getString(R.string.bridge_channel_name),
             NotificationManager.IMPORTANCE_LOW,
@@ -85,10 +130,19 @@ class AgyPulseApp : Application() {
             description = getString(R.string.bridge_channel_desc)
             setShowBadge(false)
         }
-        nm.createNotificationChannel(channel)
+        val chatChannel = NotificationChannel(
+            CHAT_ALERTS_CHANNEL_ID,
+            getString(R.string.chat_channel_name),
+            NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = getString(R.string.chat_channel_desc)
+        }
+        nm.createNotificationChannel(bridgeChannel)
+        nm.createNotificationChannel(chatChannel)
     }
 
     companion object {
         const val BRIDGE_CHANNEL_ID = "agy_pulse_bridge"
+        const val CHAT_ALERTS_CHANNEL_ID = "agy_pulse_chat_alerts"
     }
 }

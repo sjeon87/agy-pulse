@@ -9,8 +9,13 @@ import com.agypulse.companion.data.BridgeSettings
 import com.agypulse.companion.data.SettingsRepository
 import com.agypulse.companion.data.db.ActivityLogDao
 import com.agypulse.companion.data.db.ActivityLogEntity
+import com.agypulse.companion.data.db.ChatMessageDao
+import com.agypulse.companion.data.db.ChatMessageEntity
+import com.agypulse.companion.data.db.ChatOutboxDao
+import com.agypulse.companion.data.db.ChatOutboxEntity
 import com.agypulse.companion.data.db.QueuedEventDao
 import com.agypulse.companion.data.db.QueuedEventEntity
+import com.agypulse.companion.protocol.ChatAttachmentPayload
 import com.agypulse.companion.protocol.DeviceContextSnapshot
 import com.agypulse.companion.protocol.IncomingCommand
 import com.agypulse.companion.protocol.IncomingServerFrame
@@ -29,6 +34,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import okhttp3.OkHttpClient
@@ -45,13 +51,19 @@ class PulseBridgeCoordinator(
     private val settingsRepository: SettingsRepository,
     private val queuedEventDao: QueuedEventDao,
     private val activityLogDao: ActivityLogDao,
+    private val chatMessageDao: ChatMessageDao,
+    private val chatOutboxDao: ChatOutboxDao,
     val actionRegistry: ActionRegistry,
     private val actionContextProvider: () -> ActionExecutionContext,
+    private val onBackgroundNotification: (title: String, body: String, isApproval: Boolean) -> Unit = { _, _, _ -> },
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val flushMutex = Mutex()
+    private val chatFlushMutex = Mutex()
     private val running = AtomicBoolean(false)
+    private val appInForeground = AtomicBoolean(false)
     private val inFlightEventIds = ConcurrentHashMap.newKeySet<String>()
+    private val inFlightChatIds = ConcurrentHashMap.newKeySet<String>()
 
     private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
@@ -73,6 +85,10 @@ class PulseBridgeCoordinator(
     private val _state = MutableStateFlow(BridgeRuntimeState())
     val state: StateFlow<BridgeRuntimeState> = _state.asStateFlow()
 
+    fun setAppForeground(inForeground: Boolean) {
+        appInForeground.set(inForeground)
+    }
+
     fun updateListenerState(connected: Boolean) {
         _state.update { it.copy(listenerConnected = connected) }
     }
@@ -91,6 +107,7 @@ class PulseBridgeCoordinator(
         heartbeatJob = null
         handshakeComplete = false
         inFlightEventIds.clear()
+        inFlightChatIds.clear()
         val ws = activeSocket
         activeSocket = null
         ws?.close(1000, "Stopped by user")
@@ -99,6 +116,7 @@ class PulseBridgeCoordinator(
                 status = ConnectionStatus.STOPPED,
                 sessionId = "",
                 reconnectAttempt = 0,
+                typing = TypingIndicatorState(),
             )
         }
     }
@@ -112,6 +130,7 @@ class PulseBridgeCoordinator(
         heartbeatJob?.cancel()
         handshakeComplete = false
         inFlightEventIds.clear()
+        inFlightChatIds.clear()
         activeSocket?.close(1000, "Manual reconnect")
         activeSocket = null
         reconnectAttempt = 0
@@ -140,9 +159,8 @@ class PulseBridgeCoordinator(
                 ),
             )
             if (inserted == -1L) {
-                return@launch // already queued with identical dedupeKey
+                return@launch
             }
-            // Keep offline queue bounded (max 500 events, max 24h)
             queuedEventDao.pruneOlderThan(now - 24L * 3600L * 1000L)
             queuedEventDao.trimToMax(500)
 
@@ -162,6 +180,80 @@ class PulseBridgeCoordinator(
         }
     }
 
+    fun sendChatMessage(text: String, attachments: List<ChatAttachmentPayload> = emptyList()) {
+        val cleanText = text.trim()
+        if (cleanText.isEmpty() && attachments.isEmpty()) return
+
+        scope.launch {
+            val now = System.currentTimeMillis()
+            val clientMsgId = "cmsg_${now}_${UUID.randomUUID().toString().take(6)}"
+            val attSummary = attachments.joinToString(" · ") { att ->
+                val kb = ((att.sizeBytes + 1023L) / 1024L).coerceAtLeast(1L)
+                val icon = if (att.mimeType.startsWith("image/")) "🖼️" else "📎"
+                "$icon ${att.filename} (${kb}KB)"
+            }
+            val attJson = PulseJson.encodeToString(
+                ListSerializer(ChatAttachmentPayload.serializer()),
+                attachments,
+            )
+
+            chatMessageDao.insertIgnore(
+                ChatMessageEntity(
+                    localKey = clientMsgId,
+                    role = "user",
+                    source = "android_chat",
+                    text = cleanText.ifEmpty { "(첨부파일 ${attachments.size}개)" },
+                    attachmentSummary = attSummary,
+                    status = "pending",
+                    timestampMs = now,
+                ),
+            )
+            chatMessageDao.trimToMax(500)
+
+            chatOutboxDao.enqueue(
+                ChatOutboxEntity(
+                    clientMsgId = clientMsgId,
+                    text = cleanText,
+                    attachmentsJson = attJson,
+                    createdAtMs = now,
+                ),
+            )
+
+            flushChatOutbox()
+        }
+    }
+
+    fun sendApprovalDecision(approvalId: String, approved: Boolean) {
+        scope.launch {
+            val ws = activeSocket
+            if (ws != null && handshakeComplete) {
+                ws.send(ProtocolCodec.encodeApprovalDecision(approvalId, approved))
+                chatMessageDao.resolveApproval(
+                    approvalId = approvalId,
+                    status = if (approved) "approved" else "rejected",
+                    reason = if (approved) "승인 요청 전송됨…" else "거절 요청 전송됨…",
+                )
+            } else {
+                chatMessageDao.insertIgnore(
+                    ChatMessageEntity(
+                        localKey = "sys_appr_offline_${System.currentTimeMillis()}",
+                        role = "system",
+                        source = "system",
+                        text = "⚠️ 현재 데몬과 연결되어 있지 않아 승인 결정을 전송할 수 없습니다.",
+                        status = "delivered",
+                        timestampMs = System.currentTimeMillis(),
+                    ),
+                )
+            }
+        }
+    }
+
+    fun pushProactivePreference(enabled: Boolean) {
+        val ws = activeSocket ?: return
+        if (!handshakeComplete) return
+        ws.send(ProtocolCodec.encodeChatPrefs(enabled))
+    }
+
     fun pushContext(snapshot: DeviceContextSnapshot) {
         val ws = activeSocket ?: return
         if (!handshakeComplete) return
@@ -175,7 +267,10 @@ class PulseBridgeCoordinator(
     }
 
     fun flushQueueAsync() {
-        scope.launch { flushQueue() }
+        scope.launch {
+            flushQueue()
+            flushChatOutbox()
+        }
     }
 
     suspend fun testHealthCheck(settings: BridgeSettings): Result<String> = withContext(Dispatchers.IO) {
@@ -276,8 +371,9 @@ class PulseBridgeCoordinator(
             androidVersion = Build.VERSION.RELEASE ?: "",
             sdkInt = Build.VERSION.SDK_INT,
             appVersion = BuildConfig.VERSION_NAME,
-            sensors = listOf("notification", "device_state"),
+            sensors = listOf("notification", "device_state", "chat"),
             capabilities = actionRegistry.capabilities(),
+            receiveProactive = cfg.receiveProactiveAlerts,
         )
         webSocket.send(frame)
     }
@@ -299,10 +395,18 @@ class PulseBridgeCoordinator(
                     )
                 }
                 startHeartbeat(webSocket, frame.heartbeatIntervalSec.coerceIn(10, 120))
+                val cfg = settingsRepository.current
+                webSocket.send(
+                    ProtocolCodec.encodeChatSync(
+                        afterSeq = cfg.lastSyncedChatSeq,
+                        includeProactive = cfg.receiveProactiveAlerts,
+                    ),
+                )
                 scope.launch {
                     val ctxSnap = actionContextProvider().deviceStatusProvider.currentSnapshot()
                     pushContext(ctxSnap)
                     flushQueue()
+                    flushChatOutbox()
                 }
             }
 
@@ -313,6 +417,111 @@ class PulseBridgeCoordinator(
                     activityLogDao.updateStatusByEventId("notification.posted", frame.eventId, frame.status)
                     activityLogDao.updateStatusByEventId("device.battery", frame.eventId, frame.status)
                     flushQueue()
+                }
+            }
+
+            is IncomingServerFrame.ChatAck -> {
+                scope.launch {
+                    inFlightChatIds.remove(frame.clientMsgId)
+                    chatOutboxDao.deleteByClientMsgId(frame.clientMsgId)
+                    val newStatus = if (frame.status == "rejected") "failed" else "sent"
+                    chatMessageDao.markAcked(frame.clientMsgId, newStatus, frame.seq)
+                    if (frame.seq > 0L) {
+                        settingsRepository.advanceLastSyncedChatSeq(frame.seq)
+                    }
+                    if (frame.status == "rejected" && frame.error.isNotBlank()) {
+                        chatMessageDao.insertIgnore(
+                            ChatMessageEntity(
+                                localKey = "err_${frame.clientMsgId}",
+                                role = "system",
+                                source = "system",
+                                text = "⚠️ 전송 실패: ${frame.error}",
+                                status = "delivered",
+                                timestampMs = System.currentTimeMillis(),
+                            ),
+                        )
+                    }
+                    flushChatOutbox()
+                }
+            }
+
+            is IncomingServerFrame.ChatMessage -> {
+                scope.launch {
+                    val key = frame.clientMsgId?.takeIf { it.isNotBlank() } ?: frame.messageId.ifBlank {
+                        "smsg_${frame.seq}_${frame.timestampMs}"
+                    }
+                    val inserted = chatMessageDao.insertIgnore(
+                        ChatMessageEntity(
+                            localKey = key,
+                            serverSeq = frame.seq,
+                            role = if (frame.isProactive) "proactive" else frame.role,
+                            source = frame.source,
+                            title = frame.title,
+                            text = frame.text,
+                            status = "delivered",
+                            timestampMs = frame.timestampMs,
+                        ),
+                    )
+                    if (frame.seq > 0L) {
+                        settingsRepository.advanceLastSyncedChatSeq(frame.seq)
+                    }
+                    chatMessageDao.trimToMax(500)
+
+                    if (inserted != -1L && frame.role != "user" && !appInForeground.get()) {
+                        val notifTitle = when {
+                            frame.title.isNotBlank() -> frame.title
+                            frame.isProactive -> "agy-pulse 알림 (${frame.source})"
+                            else -> "agy-pulse 응답"
+                        }
+                        onBackgroundNotification(notifTitle, frame.text.take(240), false)
+                    }
+                }
+            }
+
+            is IncomingServerFrame.ChatTyping -> {
+                _state.update {
+                    it.copy(
+                        typing = TypingIndicatorState(
+                            active = frame.active,
+                            label = frame.label.ifBlank { if (frame.active) "생각 중…" else "" },
+                        ),
+                    )
+                }
+            }
+
+            is IncomingServerFrame.ApprovalRequestFrame -> {
+                scope.launch {
+                    val inserted = chatMessageDao.insertIgnore(
+                        ChatMessageEntity(
+                            localKey = "approval:${frame.approvalId}",
+                            role = "approval",
+                            source = frame.turnSource.ifBlank { "system" },
+                            title = "도구 실행 승인 요청 (${frame.toolName})",
+                            text = frame.summary,
+                            status = "approval_pending",
+                            approvalId = frame.approvalId,
+                            approvalTool = frame.toolName,
+                            approvalReason = frame.reason,
+                            timestampMs = frame.timestampMs,
+                        ),
+                    )
+                    if (inserted != -1L && !appInForeground.get()) {
+                        onBackgroundNotification(
+                            "🔐 도구 실행 승인 필요 (${frame.toolName})",
+                            frame.summary.take(200),
+                            true,
+                        )
+                    }
+                }
+            }
+
+            is IncomingServerFrame.ApprovalResolvedFrame -> {
+                scope.launch {
+                    chatMessageDao.resolveApproval(
+                        approvalId = frame.approvalId,
+                        status = if (frame.approved) "approved" else "rejected",
+                        reason = frame.reason,
+                    )
                 }
             }
 
@@ -397,6 +606,37 @@ class PulseBridgeCoordinator(
         }
     }
 
+    private suspend fun flushChatOutbox() {
+        val ws = activeSocket ?: return
+        if (!handshakeComplete) return
+        chatFlushMutex.withLock {
+            val batch = chatOutboxDao.peekBatch(limit = 15)
+            val deviceId = settingsRepository.current.deviceId
+            for (item in batch) {
+                if (!handshakeComplete || activeSocket !== ws) break
+                if (!inFlightChatIds.add(item.clientMsgId)) continue
+                val attachments = runCatching {
+                    PulseJson.decodeFromString(
+                        ListSerializer(ChatAttachmentPayload.serializer()),
+                        item.attachmentsJson,
+                    )
+                }.getOrDefault(emptyList())
+                val frame = ProtocolCodec.encodeChatSend(
+                    clientMsgId = item.clientMsgId,
+                    deviceId = deviceId,
+                    text = item.text,
+                    attachments = attachments,
+                    timestampMs = item.createdAtMs,
+                )
+                val sent = ws.send(frame)
+                if (!sent) {
+                    inFlightChatIds.remove(item.clientMsgId)
+                    break
+                }
+            }
+        }
+    }
+
     private fun startHeartbeat(webSocket: WebSocket, intervalSec: Int) {
         heartbeatJob?.cancel()
         heartbeatJob = scope.launch {
@@ -414,10 +654,17 @@ class PulseBridgeCoordinator(
         heartbeatJob?.cancel()
         heartbeatJob = null
         inFlightEventIds.clear()
+        inFlightChatIds.clear()
         activeSocket = null
 
         if (!running.get()) {
-            _state.update { it.copy(status = ConnectionStatus.STOPPED, sessionId = "") }
+            _state.update {
+                it.copy(
+                    status = ConnectionStatus.STOPPED,
+                    sessionId = "",
+                    typing = TypingIndicatorState(),
+                )
+            }
             return
         }
 
@@ -429,6 +676,7 @@ class PulseBridgeCoordinator(
                 sessionId = "",
                 lastError = reason,
                 reconnectAttempt = reconnectAttempt,
+                typing = TypingIndicatorState(),
             )
         }
 

@@ -1,6 +1,7 @@
 package com.agypulse.companion
 
 import com.agypulse.companion.protocol.CapabilitySpec
+import com.agypulse.companion.protocol.ChatAttachmentPayload
 import com.agypulse.companion.protocol.DeviceContextSnapshot
 import com.agypulse.companion.protocol.IncomingServerFrame
 import com.agypulse.companion.protocol.ProtocolCodec
@@ -13,6 +14,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -102,5 +104,62 @@ class ProtocolCodecTest {
         assertEquals("cmd_42", cmd.command.commandId)
         assertEquals("notification.reply", cmd.command.action)
         assertEquals("hi", cmd.command.params["text"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun encodesAndDecodesChatAndApprovalFrames() {
+        val sendRaw = ProtocolCodec.encodeChatSend(
+            clientMsgId = "cmsg_1",
+            deviceId = "s25u-1",
+            text = "오늘 일정 알려줘",
+            attachments = listOf(ChatAttachmentPayload("pic.jpg", "image/jpeg", "YWJj", 3L)),
+            timestampMs = 1797663000000L,
+        )
+        val sendObj = PulseJson.parseToJsonElement(sendRaw).jsonObject
+        assertEquals("chat_send", sendObj["type"]!!.jsonPrimitive.content)
+        assertEquals("cmsg_1", sendObj["client_msg_id"]!!.jsonPrimitive.content)
+        assertEquals(1, sendObj["attachments"]!!.jsonArray.size)
+
+        val syncRaw = ProtocolCodec.encodeChatSync(afterSeq = 12L, includeProactive = false)
+        val syncObj = PulseJson.parseToJsonElement(syncRaw).jsonObject
+        assertEquals("chat_sync", syncObj["type"]!!.jsonPrimitive.content)
+        assertEquals(12, syncObj["after_seq"]!!.jsonPrimitive.int)
+        assertFalse(syncObj["include_proactive"]!!.jsonPrimitive.boolean)
+
+        val decRaw = ProtocolCodec.encodeApprovalDecision("apr_9", true)
+        val decObj = PulseJson.parseToJsonElement(decRaw).jsonObject
+        assertEquals("approval_decision", decObj["type"]!!.jsonPrimitive.content)
+        assertEquals("apr_9", decObj["approval_id"]!!.jsonPrimitive.content)
+        assertTrue(decObj["approved"]!!.jsonPrimitive.boolean)
+
+        val chatAck = ProtocolCodec.decodeServerFrame(
+            """{"v":1,"type":"chat_ack","client_msg_id":"cmsg_1","server_msg_id":"smsg_1","seq":13,"status":"accepted"}""",
+        ) as IncomingServerFrame.ChatAck
+        assertEquals(13L, chatAck.seq)
+        assertEquals("accepted", chatAck.status)
+
+        val chatMsg = ProtocolCodec.decodeServerFrame(
+            """{"v":1,"type":"chat_message","seq":14,"message_id":"smsg_2","role":"assistant","source":"android_chat","kind":"chat.reply","title":"","text":"일정이 2건 있습니다","is_proactive":false,"timestamp_ms":1797663005000}""",
+        ) as IncomingServerFrame.ChatMessage
+        assertEquals("assistant", chatMsg.role)
+        assertEquals(14L, chatMsg.seq)
+
+        val typing = ProtocolCodec.decodeServerFrame(
+            """{"v":1,"type":"chat_typing","active":true,"label":"생각 중…"}""",
+        ) as IncomingServerFrame.ChatTyping
+        assertTrue(typing.active)
+        assertEquals("생각 중…", typing.label)
+
+        val apprReq = ProtocolCodec.decodeServerFrame(
+            """{"v":1,"type":"approval_request","approval_id":"apr_9","lane":"main","tool_name":"run_command","summary":"rm test","reason":"approval needed","turn_source":"android_chat","turn_trust":"trusted","timestamp_ms":1797663006000}""",
+        ) as IncomingServerFrame.ApprovalRequestFrame
+        assertEquals("apr_9", apprReq.approvalId)
+        assertEquals("run_command", apprReq.toolName)
+
+        val apprRes = ProtocolCodec.decodeServerFrame(
+            """{"v":1,"type":"approval_resolved","approval_id":"apr_9","approved":true,"reason":"telegram"}""",
+        ) as IncomingServerFrame.ApprovalResolvedFrame
+        assertTrue(apprRes.approved)
+        assertEquals("telegram", apprRes.reason)
     }
 }

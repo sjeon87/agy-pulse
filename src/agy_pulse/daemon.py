@@ -86,15 +86,25 @@ class PulseDaemon:
         if cfg.agy.triage_enabled:
             self.triage_pipe = self._build_pipe("triage")
 
+        self.android_sensor = AndroidSensor(
+            cfg.android,
+            self.store,
+            socket_path=cfg.android_socket_path,
+            attachments_dir=self.main_ws / "inbox" / "attachments",
+            on_chat_command=self.handle_android_chat_command,
+            on_approval_decision=self.handle_approval_callback,
+            get_pending_approvals=lambda: self.hook_server.pending_requests,
+        )
+
         self.router = EventRouter(
             cfg=cfg,
             store=self.store,
             telegram=self.telegram,
             main_pipe=self.main_pipe,
             triage_pipe=self.triage_pipe,
+            android_sensor=self.android_sensor,
         )
 
-        self.android_sensor = AndroidSensor(cfg.android, self.store, socket_path=cfg.android_socket_path)
         self.sensors = [
             ScheduleSensor(cfg.schedule, self.store),
             EmailSensor(cfg.email, self.store),
@@ -144,10 +154,31 @@ class PulseDaemon:
 
     async def _on_approval_request(self, req: ApprovalRequest) -> None:
         chat_id = self.main_pipe.active_turn.reply_chat_id if self.main_pipe.active_turn else None
-        await self.telegram.send_approval_card(req, chat_id=chat_id)
+        if self.cfg.telegram.enabled:
+            try:
+                await self.telegram.send_approval_card(req, chat_id=chat_id)
+            except Exception as exc:
+                log.warning("Failed to send Telegram approval card: %s", exc)
+        if self.cfg.android.enabled:
+            try:
+                await self.android_sensor.broadcast_approval_request(req)
+                await self.android_sensor.send_typing(True, "도구 승인 대기 중…")
+            except Exception as exc:
+                log.warning("Failed to broadcast Android approval card: %s", exc)
 
     async def _on_approval_resolved(self, req: ApprovalRequest, approved: bool, reason: str) -> None:
-        await self.telegram.mark_approval_resolved(req, approved, reason)
+        if self.cfg.telegram.enabled:
+            try:
+                await self.telegram.mark_approval_resolved(req, approved, reason)
+            except Exception as exc:
+                log.warning("Failed to update Telegram approval card: %s", exc)
+        if self.cfg.android.enabled:
+            try:
+                await self.android_sensor.broadcast_approval_resolved(req, approved, reason)
+                if self.main_pipe.active_turn is not None and self.main_pipe.active_turn.source == "android_chat":
+                    await self.android_sensor.send_typing(True, "생각 중…")
+            except Exception as exc:
+                log.warning("Failed to broadcast Android approval resolution: %s", exc)
 
     async def emit(self, ev: Event) -> None:
         # Higher Priority enum value runs first -> negate for min-heap PriorityQueue
@@ -336,6 +367,29 @@ class PulseDaemon:
             return "\n".join(lines)
 
         return "사용법: `/android`, `/android status [device_id]`, `/android notifs [device_id]`"
+
+    async def handle_android_chat_command(self, device_id: str, cmd: str, arg: str) -> str | None:
+        if cmd == "/rotate":
+            asyncio.create_task(self._bg_rotate_android(device_id))
+            return "🔄 memory/ 정리 후 새 세션으로 롤오버를 진행합니다…"
+        if cmd == "/digest":
+            count = self.store.count_unflushed_digest()
+            if count == 0:
+                return "누적된 다이제스트 항목이 없습니다."
+            asyncio.create_task(self.router.run_digest_briefing(reply_device_id=device_id))
+            return f"📰 다이제스트 {count}건을 정리해 브리핑을 생성합니다…"
+        return await self.handle_telegram_command("", cmd, arg)
+
+    async def _bg_rotate_android(self, device_id: str) -> None:
+        await self.router.flush_and_rotate_main()
+        await self.android_sensor.publish_chat_message(
+            role="system",
+            source="android_chat",
+            kind="chat.command_reply",
+            text="✅ memory/ 정리 및 새 세션 롤오버 완료.",
+            device_id=device_id,
+            is_proactive=False,
+        )
 
     async def _bg_rotate(self, chat_id: str) -> None:
         await self.router.flush_and_rotate_main()

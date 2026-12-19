@@ -46,6 +46,22 @@ class DigestItem:
     created_at: str
 
 
+@dataclass(slots=True)
+class AndroidChatRecord:
+    seq: int
+    message_id: str
+    role: str  # user | assistant | proactive | system
+    source: str
+    kind: str
+    title: str
+    text: str
+    device_id: str | None = None
+    client_msg_id: str | None = None
+    reply_to_client_msg_id: str | None = None
+    is_proactive: bool = False
+    created_at_ms: int = 0
+
+
 class PulseStore:
     """Thread-safe SQLite store (WAL mode) for lightweight daemon state."""
 
@@ -121,6 +137,22 @@ class PulseStore:
                     details_json TEXT NOT NULL DEFAULT '{}'
                 );
                 CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts);
+
+                CREATE TABLE IF NOT EXISTS android_chat_messages (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    message_id TEXT NOT NULL UNIQUE,
+                    client_msg_id TEXT,
+                    device_id TEXT,
+                    role TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    title TEXT NOT NULL DEFAULT '',
+                    text TEXT NOT NULL,
+                    reply_to_client_msg_id TEXT,
+                    is_proactive INTEGER NOT NULL DEFAULT 0,
+                    created_at_ms INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_android_chat_seq ON android_chat_messages(seq);
                 """
             )
 
@@ -337,6 +369,120 @@ class PulseStore:
                 """,
                 (run_count, last_run_at, next_run_at, 1 if enabled else 0, job_id),
             )
+
+    # --- Android Chat Log (for reconnect sync) ---
+    def add_chat_message(
+        self,
+        *,
+        role: str,
+        source: str,
+        kind: str,
+        text: str,
+        title: str = "",
+        device_id: str | None = None,
+        client_msg_id: str | None = None,
+        reply_to_client_msg_id: str | None = None,
+        is_proactive: bool = False,
+        message_id: str | None = None,
+        created_at_ms: int | None = None,
+    ) -> AndroidChatRecord:
+        mid = message_id or f"smsg_{uuid.uuid4().hex[:12]}"
+        ts_ms = int(created_at_ms if created_at_ms is not None else datetime.now(timezone.utc).timestamp() * 1000)
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                """
+                INSERT INTO android_chat_messages(
+                    message_id, client_msg_id, device_id, role, source, kind,
+                    title, text, reply_to_client_msg_id, is_proactive, created_at_ms
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    mid,
+                    client_msg_id,
+                    device_id,
+                    role,
+                    source,
+                    kind,
+                    title,
+                    text,
+                    reply_to_client_msg_id,
+                    1 if is_proactive else 0,
+                    ts_ms,
+                ),
+            )
+            seq = int(cur.lastrowid or 0)
+            # Keep history bounded cleanly (latest 2000 rows)
+            self._conn.execute(
+                """
+                DELETE FROM android_chat_messages
+                WHERE seq NOT IN (SELECT seq FROM android_chat_messages ORDER BY seq DESC LIMIT 2000)
+                """
+            )
+        return AndroidChatRecord(
+            seq=seq,
+            message_id=mid,
+            role=role,
+            source=source,
+            kind=kind,
+            title=title,
+            text=text,
+            device_id=device_id,
+            client_msg_id=client_msg_id,
+            reply_to_client_msg_id=reply_to_client_msg_id,
+            is_proactive=is_proactive,
+            created_at_ms=ts_ms,
+        )
+
+    def list_chat_messages_after(
+        self,
+        after_seq: int,
+        *,
+        include_proactive: bool = True,
+        limit: int = 100,
+    ) -> list[AndroidChatRecord]:
+        with self._lock:
+            if include_proactive:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM android_chat_messages
+                    WHERE seq > ?
+                    ORDER BY seq ASC
+                    LIMIT ?
+                    """,
+                    (after_seq, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM android_chat_messages
+                    WHERE seq > ? AND is_proactive = 0
+                    ORDER BY seq ASC
+                    LIMIT ?
+                    """,
+                    (after_seq, limit),
+                ).fetchall()
+            return [
+                AndroidChatRecord(
+                    seq=int(r["seq"]),
+                    message_id=str(r["message_id"]),
+                    role=str(r["role"]),
+                    source=str(r["source"]),
+                    kind=str(r["kind"]),
+                    title=str(r["title"]),
+                    text=str(r["text"]),
+                    device_id=str(r["device_id"]) if r["device_id"] else None,
+                    client_msg_id=str(r["client_msg_id"]) if r["client_msg_id"] else None,
+                    reply_to_client_msg_id=str(r["reply_to_client_msg_id"]) if r["reply_to_client_msg_id"] else None,
+                    is_proactive=bool(r["is_proactive"]),
+                    created_at_ms=int(r["created_at_ms"]),
+                )
+                for r in rows
+            ]
+
+    def latest_chat_seq(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COALESCE(MAX(seq), 0) AS m FROM android_chat_messages").fetchone()
+            return int(row["m"]) if row else 0
 
     # --- Audit ---
     def audit(self, category: str, source: str, summary: str, details: dict[str, Any] | None = None) -> None:

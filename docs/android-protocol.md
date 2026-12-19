@@ -30,6 +30,15 @@
 | Android → Daemon | `context` | 배터리·화면·네트워크 등 수동 컨텍스트 스냅샷 갱신 (LLM 미호출) |
 | Daemon → Android | `command` | 도구/행동 지시 (`device.status`, `notifications.list`, `notification.reply`, …) |
 | Android → Daemon | `command_result` | `command` 실행 결과 또는 표준 에러 코드 응답 |
+| Android → Daemon | `chat_send` | 사용자 채팅 메시지 / 슬래시 명령 / 첨부파일(base64) 전송 |
+| Daemon → Android | `chat_ack` | 채팅 메시지 수신 확인 및 서버 시퀀스 번호(`seq`) 반환 |
+| Daemon → Android | `chat_message` | 에이전트 응답·슬래시 명령 출력·프로액티브 알림/브리핑 전달 |
+| Android → Daemon | `chat_sync` | 재연결 시 누락된 채팅 메시지(`after_seq`) 및 대기 중 승인 카드 동기화 요청 |
+| Android → Daemon | `chat_prefs` | 프로액티브 알림 수신 여부(`receive_proactive`) 실시간 변경 |
+| Daemon → Android | `chat_typing` | 에이전트 생각 중/도구 승인 대기 인디케이터 |
+| Daemon → Android | `approval_request` | `PreToolUse` 도구 실행 인라인 승인 요청 카드 |
+| Android → Daemon | `approval_decision` | 사용자의 승인/거절 선택 전송 (텔레그램과 실시간 양방향 동기화) |
+| Daemon → Android | `approval_resolved` | 승인/거절/타임아웃 확정 결과 브로드캐스트 |
 | 양방향 | `ping` / `pong` | 애플리케이션 레벨 연결 유지 (RFC 6455 Ping/Pong 프레임 병행) |
 
 ---
