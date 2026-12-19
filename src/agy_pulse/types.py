@@ -117,6 +117,17 @@ class ActiveTurnContext:
 
 
 @dataclass(slots=True)
+class AllowlistRule:
+    id: str
+    rule_type: str  # android_action | mcp_tool | shell_prefix | file_dir | tool
+    pattern: str
+    trust_scope: str  # trusted | any
+    label: str
+    created_by: str = ""
+    created_at: str = ""
+
+
+@dataclass(slots=True)
 class ApprovalRequest:
     id: str
     lane: str
@@ -126,4 +137,14 @@ class ApprovalRequest:
     reason: str
     turn_source: str
     turn_trust: TrustLevel
+    cwd: str = ""
+    allow_rule_type: str = ""
+    allow_rule_pattern: str = ""
+    allow_rule_trust_scope: str = ""
+    allow_rule_label: str = ""
+    saved_rule_id: str = ""
     created_at: datetime = field(default_factory=utc_now)
+
+    @property
+    def can_always_allow(self) -> bool:
+        return bool(self.allow_rule_type and self.allow_rule_pattern)

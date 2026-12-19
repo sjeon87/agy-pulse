@@ -40,7 +40,7 @@ PROTOCOL_VERSION = 1
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 ChatCommandHandler = Callable[[str, str, str], Awaitable[str | None]]
-ApprovalDecisionHandler = Callable[[str, bool, str], Awaitable[str]]
+ApprovalDecisionHandler = Callable[..., Awaitable[str]]
 PendingApprovalsProvider = Callable[[], list[ApprovalRequest]]
 
 _PRIORITY_MAP = {
@@ -635,6 +635,9 @@ class AndroidSensor(Sensor):
             "reason": req.reason,
             "turn_source": req.turn_source,
             "turn_trust": req.turn_trust.value,
+            "can_always_allow": req.can_always_allow,
+            "allow_rule_label": req.allow_rule_label,
+            "allow_rule_scope": req.allow_rule_trust_scope,
             "timestamp_ms": int(req.created_at.timestamp() * 1000),
         }
 
@@ -818,11 +821,18 @@ class AndroidSensor(Sensor):
     async def _handle_approval_decision(self, sess: AndroidDeviceSession, msg: dict[str, Any]) -> None:
         approval_id = str(msg.get("approval_id") or "").strip()
         approved = bool(msg.get("approved", False))
+        always = bool(msg.get("always", False))
         if not approval_id or self.on_approval_decision is None:
             return
         actor = f"android:{sess.device_name or sess.device_id}"
-        result_msg = await self.on_approval_decision(approval_id, approved, actor)
-        log.info("Android approval decision %s approved=%s -> %s", approval_id, approved, result_msg)
+        result_msg = await self.on_approval_decision(approval_id, approved, actor, always)
+        log.info(
+            "Android approval decision %s approved=%s always=%s -> %s",
+            approval_id,
+            approved,
+            always,
+            result_msg,
+        )
 
     async def publish_chat_message(
         self,

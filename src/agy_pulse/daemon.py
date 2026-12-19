@@ -32,8 +32,9 @@ HELP_TEXT = """🤖 agy-pulse 원격 제어 명령
 • /status — 데몬·파이프·토큰·예약·승인 대기 상태
 • /stop — 킬 스위치 ON (모든 쓰기/외부 도구 즉시 차단)
 • /resume — 킬 스위치 OFF
-• /approve [id] — 대기 중인 도구 실행 승인
+• /approve [id] [always] — 대기 중인 도구 실행 승인 (always: 항상 허용 규칙 저장)
 • /reject [id] — 대기 중인 도구 실행 거절
+• /allowlist [rm <id>|clear] — 저장된 "항상 허용" 도구 규칙 조회·삭제
 • /new — 메인 agy 세션을 새 대화로 초기화
 • /rotate — memory/ 정리 후 새 세션으로 롤오버
 • /model [slug] — 메인 파이프 모델 조회 또는 즉시 변경
@@ -62,7 +63,7 @@ class PulseDaemon:
         from agy_pulse.workspace import ensure_workspaces
 
         self.main_ws, self.triage_ws, self.settings_path = ensure_workspaces(cfg)
-        self.policy = PolicyEngine(cfg.policy, home_dir=cfg.home_dir, workspace_dir=self.main_ws)
+        self.policy = PolicyEngine(cfg.policy, home_dir=cfg.home_dir, workspace_dir=self.main_ws, store=self.store)
         self.telegram = TelegramClient(
             cfg.telegram,
             store=self.store,
@@ -184,14 +185,26 @@ class PulseDaemon:
         # Higher Priority enum value runs first -> negate for min-heap PriorityQueue
         await self._queue.put((-int(ev.priority), next(self._seq), ev))
 
-    async def handle_approval_callback(self, req_id: str, approved: bool, actor: str) -> str:
+    async def handle_approval_callback(
+        self,
+        req_id: str,
+        approved: bool,
+        actor: str,
+        always: bool = False,
+    ) -> str:
         req = self.hook_server.resolve_approval(
             req_id,
             approved=approved,
+            always=always,
+            actor=actor,
             reason=f"{'승인' if approved else '거절'} ({actor})",
         )
         if req is None:
             return "이미 처리되었거나 만료된 요청입니다."
+        if approved and always:
+            if req.saved_rule_id:
+                return f"🔓 승인 + 항상 허용 저장됨 ({req.allow_rule_label})"
+            return "✅ 1회 승인됨 (복합/위험 명령은 항상 허용 미저장)"
         return "✅ 승인 처리됨" if approved else "❌ 거절 처리됨"
 
     async def handle_telegram_command(self, chat_id: str, cmd: str, arg: str) -> str | None:
@@ -212,10 +225,30 @@ class PulseDaemon:
             return "▶️ 킬 스위치가 해제되었습니다."
 
         if cmd == "/approve":
+            tokens = arg.split()
+            always = False
+            req_id_arg = ""
+            for tok in tokens:
+                low_tok = tok.lower()
+                if low_tok in ("always", "--always", "항상"):
+                    always = True
+                elif not req_id_arg:
+                    req_id_arg = tok
             req = (
-                self.hook_server.resolve_approval(arg, approved=True, reason="Telegram /approve")
-                if arg
-                else self.hook_server.resolve_single_pending(approved=True, reason="Telegram /approve")
+                self.hook_server.resolve_approval(
+                    req_id_arg,
+                    approved=True,
+                    always=always,
+                    actor="command",
+                    reason="Telegram /approve",
+                )
+                if req_id_arg
+                else self.hook_server.resolve_single_pending(
+                    approved=True,
+                    always=always,
+                    actor="command",
+                    reason="Telegram /approve",
+                )
             )
             if req is None:
                 pending = self.hook_server.pending_requests
@@ -223,7 +256,15 @@ class PulseDaemon:
                     return "대기 중인 승인 요청이 없습니다."
                 ids = ", ".join(r.id for r in pending)
                 return f"여러 요청이 대기 중입니다. ID를 지정하세요: {ids}"
+            if always and req.saved_rule_id:
+                scope_txt = "비신뢰 포함" if req.allow_rule_trust_scope == "any" else "신뢰 턴"
+                return f"🔓 항상 허용 저장 및 승인됨: {req.id} ({req.allow_rule_label}, {scope_txt}, `{req.saved_rule_id}`)"
+            if always and not req.saved_rule_id:
+                return f"✅ 1회 승인됨: {req.id} ({req.tool_name}) — 안전상 항상 허용 규칙은 저장되지 않았습니다."
             return f"✅ 승인됨: {req.id} ({req.tool_name})"
+
+        if cmd == "/allowlist":
+            return self._handle_allowlist_command(arg)
 
         if cmd == "/reject":
             req = (
@@ -418,6 +459,37 @@ class PulseDaemon:
         await self.router.flush_and_rotate_main()
         await self.telegram.send_message("✅ memory/ 정리 및 새 세션 롤오버 완료.", chat_id=chat_id)
 
+    def _handle_allowlist_command(self, arg: str) -> str:
+        parts = arg.strip().split()
+        sub = parts[0].lower() if parts else "list"
+
+        if sub in ("list", "ls", "show"):
+            rules = self.store.list_allowlist_rules()
+            if not rules:
+                return "🔓 저장된 '항상 허용' 규칙이 없습니다."
+            lines = [f"🔓 저장된 항상 허용 규칙 ({len(rules)}개)"]
+            for r in rules[:30]:
+                scope_txt = "비신뢰 포함" if r.trust_scope == "any" else "신뢰 턴"
+                lines.append(f"• `{r.id}` [{scope_txt}] {r.label or r.pattern} (`{r.rule_type}:{r.pattern}`)")
+            lines.append("\n삭제: `/allowlist rm <id>` · 전체 삭제: `/allowlist clear`")
+            return "\n".join(lines)
+
+        if sub in ("rm", "del", "delete", "remove"):
+            if len(parts) < 2:
+                return "삭제할 규칙 ID를 지정하세요: `/allowlist rm <id>`"
+            deleted = self.store.delete_allowlist_rule(parts[1])
+            if deleted is None:
+                return f"일치하는 규칙을 찾을 수 없습니다: `{parts[1]}`"
+            self.store.audit("tool.allowlist.delete", "command", f"Deleted {deleted.id} ({deleted.label})")
+            return f"🗑 항상 허용 규칙 삭제됨: `{deleted.id}` ({deleted.label})"
+
+        if sub == "clear":
+            count = self.store.clear_allowlist_rules()
+            self.store.audit("tool.allowlist.clear", "command", f"Cleared {count} allowlist rules")
+            return f"🧹 항상 허용 규칙 {count}개를 모두 삭제했습니다."
+
+        return "사용법: `/allowlist`, `/allowlist rm <id>`, `/allowlist clear`"
+
     def format_status(self) -> str:
         uptime_s = int((datetime.now(timezone.utc) - self.started_at).total_seconds())
         h, rem = divmod(uptime_s, 3600)
@@ -425,6 +497,7 @@ class PulseDaemon:
         ms = self.main_pipe.status_dict()
         ts = self.triage_pipe.status_dict() if self.triage_pipe else None
         pending = len(self.hook_server.pending_requests)
+        allow_count = len(self.store.list_allowlist_rules())
         digests = self.store.count_unflushed_digest()
         scheds = len(self.store.list_schedules(include_disabled=False))
 
@@ -437,7 +510,9 @@ class PulseDaemon:
             lines.append(
                 f"• Triage 파이프: {'ON' if self.router.triage_enabled else 'OFF'} ({ts['backend']}/{ts['model']}, turns={ts['turns_in_session']})"
             )
-        lines.append(f"• 대기 큐: {self._queue.qsize()} | 승인 대기: {pending} | 다이제스트 버퍼: {digests} | 활성 예약: {scheds}")
+        lines.append(
+            f"• 대기 큐: {self._queue.qsize()} | 승인 대기: {pending} | 항상 허용 규칙: {allow_count} | 다이제스트 버퍼: {digests} | 활성 예약: {scheds}"
+        )
         if self.cfg.android.enabled:
             devs = self.android_sensor.connected_devices_summary()
             if devs:

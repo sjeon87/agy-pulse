@@ -103,8 +103,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         app.bridgeCoordinator.sendChatMessage(text, attachments)
     }
 
-    fun decideApproval(approvalId: String, approved: Boolean) {
-        app.bridgeCoordinator.sendApprovalDecision(approvalId, approved)
+    fun decideApproval(approvalId: String, approved: Boolean, always: Boolean = false) {
+        app.bridgeCoordinator.sendApprovalDecision(approvalId, approved, always)
     }
 
     fun clearChatHistory() {

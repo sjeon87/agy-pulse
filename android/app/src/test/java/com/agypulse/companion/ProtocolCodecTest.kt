@@ -126,11 +126,12 @@ class ProtocolCodecTest {
         assertEquals(12, syncObj["after_seq"]!!.jsonPrimitive.int)
         assertFalse(syncObj["include_proactive"]!!.jsonPrimitive.boolean)
 
-        val decRaw = ProtocolCodec.encodeApprovalDecision("apr_9", true)
+        val decRaw = ProtocolCodec.encodeApprovalDecision("apr_9", true, always = true)
         val decObj = PulseJson.parseToJsonElement(decRaw).jsonObject
         assertEquals("approval_decision", decObj["type"]!!.jsonPrimitive.content)
         assertEquals("apr_9", decObj["approval_id"]!!.jsonPrimitive.content)
         assertTrue(decObj["approved"]!!.jsonPrimitive.boolean)
+        assertTrue(decObj["always"]!!.jsonPrimitive.boolean)
 
         val chatAck = ProtocolCodec.decodeServerFrame(
             """{"v":1,"type":"chat_ack","client_msg_id":"cmsg_1","server_msg_id":"smsg_1","seq":13,"status":"accepted"}""",
@@ -151,10 +152,13 @@ class ProtocolCodecTest {
         assertEquals("생각 중…", typing.label)
 
         val apprReq = ProtocolCodec.decodeServerFrame(
-            """{"v":1,"type":"approval_request","approval_id":"apr_9","lane":"main","tool_name":"run_command","summary":"rm test","reason":"approval needed","turn_source":"android_chat","turn_trust":"trusted","timestamp_ms":1797663006000}""",
+            """{"v":1,"type":"approval_request","approval_id":"apr_9","lane":"main","tool_name":"run_command","summary":"agy-pulse android call ui.tap","reason":"approval needed","turn_source":"android_chat","turn_trust":"trusted","can_always_allow":true,"allow_rule_label":"안드로이드 ui.tap","allow_rule_scope":"trusted","timestamp_ms":1797663006000}""",
         ) as IncomingServerFrame.ApprovalRequestFrame
         assertEquals("apr_9", apprReq.approvalId)
         assertEquals("run_command", apprReq.toolName)
+        assertTrue(apprReq.canAlwaysAllow)
+        assertEquals("안드로이드 ui.tap", apprReq.allowRuleLabel)
+        assertEquals("trusted", apprReq.allowRuleScope)
 
         val apprRes = ProtocolCodec.decodeServerFrame(
             """{"v":1,"type":"approval_resolved","approval_id":"apr_9","approved":true,"reason":"telegram"}""",

@@ -147,7 +147,7 @@ async def _run_ask(
 ) -> int:
     main_ws, triage_ws, _ = ensure_workspaces(cfg)
     store = PulseStore(cfg.db_path)
-    policy = PolicyEngine(cfg.policy, home_dir=cfg.home_dir, workspace_dir=main_ws)
+    policy = PolicyEngine(cfg.policy, home_dir=cfg.home_dir, workspace_dir=main_ws, store=store)
 
     active: dict[str, ActiveTurnContext | None] = {
         lane: ActiveTurnContext(lane=lane, turn_id="cli_ask", source="cli", kind="cli.ask", trust=TrustLevel.TRUSTED, summary=prompt[:80])
@@ -595,7 +595,45 @@ def build_parser() -> argparse.ArgumentParser:
     p_logs = svc_sub.add_parser("logs")
     p_logs.add_argument("-n", "--lines", type=int, default=60)
 
+    p_alw = sub.add_parser("allowlist", help="Manage persistent 'approve & always allow' tool rules")
+    alw_sub = p_alw.add_subparsers(dest="allow_cmd", required=True)
+    alw_sub.add_parser("list", help="List saved allowlist rules")
+    p_alw_rm = alw_sub.add_parser("rm", help="Delete an allowlist rule by ID prefix")
+    p_alw_rm.add_argument("rule_id")
+    alw_sub.add_parser("clear", help="Clear all saved allowlist rules")
+
     return p
+
+
+def _cmd_allowlist(cfg: PulseConfig, args: argparse.Namespace) -> int:
+    store = PulseStore(cfg.db_path)
+    try:
+        action = args.allow_cmd
+        if action == "list":
+            rules = store.list_allowlist_rules()
+            if not rules:
+                print("No saved allowlist rules.")
+                return 0
+            for r in rules:
+                scope = "any" if r.trust_scope == "any" else "trusted"
+                print(f"{r.id}  [{scope:7}]  {r.rule_type:14}  {r.pattern}  ({r.label})")
+            return 0
+        if action == "rm":
+            deleted = store.delete_allowlist_rule(args.rule_id)
+            if deleted is None:
+                print(f"Rule not found: {args.rule_id}", file=sys.stderr)
+                return 1
+            store.audit("tool.allowlist.delete", "cli", f"Deleted {deleted.id} ({deleted.label})")
+            print(f"Deleted {deleted.id} ({deleted.label})")
+            return 0
+        if action == "clear":
+            count = store.clear_allowlist_rules()
+            store.audit("tool.allowlist.clear", "cli", f"Cleared {count} rules")
+            print(f"Cleared {count} allowlist rule(s).")
+            return 0
+        return 1
+    finally:
+        store.close()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -624,6 +662,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_android(cfg, args)
     if args.command == "service":
         return _cmd_service(cfg, args)
+    if args.command == "allowlist":
+        return _cmd_allowlist(cfg, args)
     return 0
 
 

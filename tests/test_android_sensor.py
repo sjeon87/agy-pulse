@@ -797,6 +797,68 @@ def test_android_chat_attachments_sync_proactive_and_approval_roundtrip(tmp_path
             assert res_frame is not None
             assert res_frame["approval_id"] == approval_id and res_frame["approved"] is True
 
+            # 5b. Live "Approve & Don't Ask Again" (always=True) round-trip via Android WS + /allowlist management
+            eval_tap1 = asyncio.create_task(
+                daemon.hook_server.evaluate_and_approve(
+                    lane="main",
+                    tool_name="run_command",
+                    tool_args={"CommandLine": 'agy-pulse android call ui.tap --params \'{"x":100,"y":200}\''},
+                )
+            )
+            tap_req_frame = None
+            for _ in range(4):
+                f = await ws.recv_json(timeout=5.0)
+                if f["type"] == "approval_request":
+                    tap_req_frame = f
+                    break
+            assert tap_req_frame is not None
+            assert tap_req_frame["can_always_allow"] is True
+            assert tap_req_frame["allow_rule_label"] == "안드로이드 ui.tap"
+            assert tap_req_frame["allow_rule_scope"] == "trusted"
+
+            await ws.send_json(
+                {
+                    "v": 1,
+                    "type": "approval_decision",
+                    "approval_id": tap_req_frame["approval_id"],
+                    "approved": True,
+                    "always": True,
+                }
+            )
+            tap_decision1 = await asyncio.wait_for(eval_tap1, timeout=5.0)
+            assert tap_decision1["decision"] == "auto_approve"
+
+            tap_res_frame = None
+            for _ in range(4):
+                f = await ws.recv_json(timeout=5.0)
+                if f["type"] == "approval_resolved" and f["approval_id"] == tap_req_frame["approval_id"]:
+                    tap_res_frame = f
+                    break
+            assert tap_res_frame is not None
+            assert tap_res_frame["approved"] is True
+            assert "항상 허용" in tap_res_frame["reason"]
+
+            # Second trusted ui.tap call auto-approves immediately without prompting!
+            tap_decision2 = await asyncio.wait_for(
+                daemon.hook_server.evaluate_and_approve(
+                    lane="main",
+                    tool_name="run_command",
+                    tool_args={"CommandLine": 'agy-pulse android call ui.tap --params \'{"x":500,"y":900}\''},
+                ),
+                timeout=2.0,
+            )
+            assert tap_decision2["decision"] == "auto_approve"
+            assert "Saved allowlist rule" in tap_decision2["reason"]
+
+            # /allowlist lists and removes the saved rule
+            list_reply = await daemon.handle_android_chat_command("s25u-chat", "/allowlist", "")
+            assert list_reply is not None and "안드로이드 ui.tap" in list_reply
+            rules = daemon.store.list_allowlist_rules()
+            assert len(rules) == 1
+            rm_reply = await daemon.handle_android_chat_command("s25u-chat", "/allowlist", f"rm {rules[0].id}")
+            assert rm_reply is not None and "삭제됨" in rm_reply
+            assert daemon.store.list_allowlist_rules() == []
+
             # 6. chat_sync replays messages after `last_seq`
             await ws.send_json({"v": 1, "type": "chat_sync", "after_seq": last_seq, "include_proactive": True})
             synced = None

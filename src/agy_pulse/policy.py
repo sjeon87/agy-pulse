@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import re
 import shlex
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from agy_pulse.config import PolicyConfig
 from agy_pulse.security import (
@@ -17,7 +18,10 @@ from agy_pulse.security import (
     is_within_dir,
     parse_safe_single_command,
 )
-from agy_pulse.types import ActiveTurnContext, TrustLevel
+from agy_pulse.types import ActiveTurnContext, AllowlistRule, TrustLevel
+
+if TYPE_CHECKING:
+    from agy_pulse.store import PulseStore
 
 READ_ONLY_TOOLS: frozenset[str] = frozenset(
     {
@@ -142,6 +146,14 @@ class PolicyDecision:
     summary: str
 
 
+@dataclass(slots=True)
+class AllowlistRuleSpec:
+    rule_type: str  # android_action | mcp_tool | shell_prefix | file_dir | tool
+    pattern: str
+    trust_scope: str  # trusted | any
+    label: str
+
+
 def normalize_shell_command(raw: Any) -> str:
     """Unwrap a single non-nested shell wrapper like `/bin/zsh -lc 'cmd'` safely."""
     if isinstance(raw, list):
@@ -222,6 +234,145 @@ _TRUSTED_READ_ANDROID_ACTIONS: frozenset[str] = frozenset(
     }
 )
 
+_DISALLOWED_SHELL_PREFIX_BINS: frozenset[str] = frozenset(
+    {
+        "sh",
+        "bash",
+        "zsh",
+        "fish",
+        "dash",
+        "csh",
+        "tcsh",
+        "ksh",
+        "sudo",
+        "su",
+        "doas",
+        "env",
+        "xargs",
+        "eval",
+        "exec",
+        "rm",
+        "rmdir",
+        "dd",
+        "mkfs",
+        "fdisk",
+        "diskutil",
+        "chmod",
+        "chown",
+        "chflags",
+        "kill",
+        "killall",
+        "pkill",
+        "curl",
+        "wget",
+        "nc",
+        "ncat",
+        "ssh",
+        "scp",
+        "sftp",
+        "rsync",
+        "osascript",
+        "launchctl",
+        "defaults",
+        "security",
+    }
+)
+
+_SCRIPT_RUNNER_BINS: frozenset[str] = frozenset(
+    {
+        "python",
+        "python3",
+        "node",
+        "deno",
+        "bun",
+        "ruby",
+        "perl",
+        "php",
+        "swift",
+    }
+)
+
+_MULTI_SUBCMD_BINS: frozenset[str] = frozenset(
+    {
+        "himalaya",
+        "gh",
+        "docker",
+        "kubectl",
+        "gcloud",
+        "aws",
+        "az",
+        "npm",
+        "pnpm",
+        "yarn",
+        "cargo",
+        "agy-pulse",
+        "adb",
+        "tailscale",
+    }
+)
+
+_SUBCMD_TOKEN_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9:_-]{0,31}$")
+
+
+def _derive_shell_prefix(argv: list[str]) -> list[str] | None:
+    if not argv:
+        return None
+    prog = Path(argv[0]).name.lower()
+    if prog == "uv" and len(argv) >= 3 and argv[1] == "run":
+        inner = _derive_shell_prefix(argv[2:])
+        if inner is None:
+            return None
+        return [argv[0], argv[1], *inner]
+    if prog in _DISALLOWED_SHELL_PREFIX_BINS:
+        return None
+    if prog in _SCRIPT_RUNNER_BINS:
+        if len(argv) < 2 or not argv[1].strip() or argv[1].startswith("-"):
+            return None
+        return [argv[0], argv[1]]
+    prefix = [argv[0]]
+    max_sub = 2 if prog in _MULTI_SUBCMD_BINS else 1
+    for tok in argv[1 : 1 + max_sub]:
+        if _SUBCMD_TOKEN_RE.match(tok):
+            prefix.append(tok)
+        else:
+            break
+    return prefix
+
+
+def _resolve_file_path(raw: str, cwd: Path) -> Path | None:
+    s = raw.strip()
+    if not s:
+        return None
+    try:
+        p = Path(os.path.expandvars(s)).expanduser()
+        if not p.is_absolute():
+            p = cwd / p
+        return p.resolve(strict=False)
+    except Exception:
+        return None
+
+
+def _short_dir_label(target_dir: Path, workspace_dir: Path) -> str:
+    resolved = target_dir.resolve(strict=False)
+    ws = workspace_dir.resolve(strict=False)
+    try:
+        rel = resolved.relative_to(ws)
+        return "workspace" if str(rel) == "." else f"workspace/{rel}"
+    except ValueError:
+        pass
+    user_home = Path.home().resolve(strict=False)
+    try:
+        rel_home = resolved.relative_to(user_home)
+        return "~" if str(rel_home) == "." else f"~/{rel_home}"
+    except ValueError:
+        return str(resolved)
+
+
+def _rule_scope_matches(rule_scope: str, trust: TrustLevel) -> bool:
+    if rule_scope == "any":
+        return True
+    return trust == TrustLevel.TRUSTED
+
 
 def _normalize_android_action_name(name: str) -> str:
     low = name.strip().lower()
@@ -262,11 +413,19 @@ def _extract_android_action(argv: list[str]) -> str | None:
 class PolicyEngine:
     """Evaluates PreToolUse tool calls under hybrid/strict/autonomous rules."""
 
-    def __init__(self, cfg: PolicyConfig, *, home_dir: Path, workspace_dir: Path) -> None:
+    def __init__(
+        self,
+        cfg: PolicyConfig,
+        *,
+        home_dir: Path,
+        workspace_dir: Path,
+        store: PulseStore | None = None,
+    ) -> None:
         self.cfg = cfg
         self.home_dir = home_dir.resolve()
         self.workspace_dir = workspace_dir.resolve()
         self.memory_dir = (self.workspace_dir / "memory").resolve()
+        self.store = store
         self._read_cmd_res = [re.compile(p) for p in cfg.allow_read_commands]
         self._trusted_cmd_res = [re.compile(p) for p in cfg.allow_trusted_commands]
         self._allow_android_untrusted = {
@@ -277,6 +436,158 @@ class PolicyEngine:
         }
         if cfg.allow_trusted_android_reads:
             self._allow_android_trusted |= _TRUSTED_READ_ANDROID_ACTIONS
+
+    def _dynamic_rules(self) -> list[AllowlistRule]:
+        if self.store is None:
+            return []
+        return self.store.list_allowlist_rules()
+
+    def derive_allowlist_rule(
+        self,
+        *,
+        tool_name: str,
+        tool_args: dict[str, Any],
+        trust: TrustLevel,
+        cwd: Path | None = None,
+    ) -> AllowlistRuleSpec | None:
+        """Derive a scoped, safe 'approve & don't ask again' rule for a tool call, or None if unsafe."""
+        trust_scope = "any" if trust == TrustLevel.UNTRUSTED else "trusted"
+        effective_cwd = (cwd or self.workspace_dir).resolve(strict=False)
+
+        if tool_name in SHELL_TOOLS:
+            cmd = normalize_shell_command(tool_args.get("CommandLine") or tool_args.get("command") or "")
+            safe_argv = parse_safe_single_command(cmd)
+            if safe_argv is None:
+                return None
+
+            android_action = _extract_android_action(safe_argv)
+            if android_action:
+                out_path = _extract_cli_out_path(safe_argv)
+                if out_path is not None:
+                    if not out_path.strip() or not is_within_dir(out_path, self.workspace_dir, cwd=effective_cwd):
+                        return None
+                return AllowlistRuleSpec(
+                    rule_type="android_action",
+                    pattern=android_action,
+                    trust_scope=trust_scope,
+                    label=f"안드로이드 {android_action}",
+                )
+
+            prefix = _derive_shell_prefix(safe_argv)
+            if not prefix:
+                return None
+            pattern = shlex.join(prefix)
+            return AllowlistRuleSpec(
+                rule_type="shell_prefix",
+                pattern=pattern,
+                trust_scope=trust_scope,
+                label=f"셸 명령 ({pattern})",
+            )
+
+        if tool_name in FILE_WRITE_TOOLS:
+            raw_paths = extract_paths(tool_args)
+            if not raw_paths:
+                return None
+            resolved_paths: list[Path] = []
+            for rp in raw_paths:
+                res = _resolve_file_path(rp, effective_cwd)
+                if res is None:
+                    return None
+                resolved_paths.append(res)
+            try:
+                common_dir = Path(os.path.commonpath([str(p.parent) for p in resolved_paths])).resolve(strict=False)
+            except ValueError:
+                return None
+
+            user_home = Path.home().resolve(strict=False)
+            disallowed_dirs = {
+                Path("/").resolve(strict=False),
+                user_home,
+                user_home.parent,
+                self.home_dir,
+            }
+            if common_dir in disallowed_dirs:
+                return None
+            blocked, _ = is_sensitive_path(
+                str(common_dir),
+                home_dir=self.home_dir,
+                cwd=effective_cwd,
+                extra_deny_patterns=self.cfg.deny_path_patterns,
+            )
+            if blocked:
+                return None
+            return AllowlistRuleSpec(
+                rule_type="file_dir",
+                pattern=str(common_dir),
+                trust_scope=trust_scope,
+                label=f"파일 쓰기 ({_short_dir_label(common_dir, self.workspace_dir)})",
+            )
+
+        if tool_name in ("call_mcp_tool", "mcpToolCall", "mcpElicitation") or tool_name.startswith("mcp_"):
+            canonical = _canonical_mcp_name(tool_name, tool_args).strip()
+            if not canonical or canonical == "/":
+                return None
+            return AllowlistRuleSpec(
+                rule_type="mcp_tool",
+                pattern=canonical,
+                trust_scope=trust_scope,
+                label=f"MCP {canonical}",
+            )
+
+        clean_tool = tool_name.strip()
+        if not clean_tool:
+            return None
+        return AllowlistRuleSpec(
+            rule_type="tool",
+            pattern=clean_tool,
+            trust_scope=trust_scope,
+            label=f"도구 {clean_tool}",
+        )
+
+    def _match_dynamic_file_dir(
+        self,
+        paths: list[str],
+        *,
+        trust: TrustLevel,
+        cwd: Path,
+    ) -> AllowlistRule | None:
+        if not paths:
+            return None
+        for rule in self._dynamic_rules():
+            if rule.rule_type != "file_dir" or not _rule_scope_matches(rule.trust_scope, trust):
+                continue
+            target_dir = Path(rule.pattern)
+            if all(is_within_dir(p, target_dir, cwd=cwd) for p in paths):
+                return rule
+        return None
+
+    def _match_dynamic_android_action(self, android_action: str, *, trust: TrustLevel) -> AllowlistRule | None:
+        for rule in self._dynamic_rules():
+            if (
+                rule.rule_type == "android_action"
+                and rule.pattern == android_action
+                and _rule_scope_matches(rule.trust_scope, trust)
+            ):
+                return rule
+        return None
+
+    def _match_dynamic_shell_prefix(self, safe_argv: list[str], *, trust: TrustLevel) -> AllowlistRule | None:
+        for rule in self._dynamic_rules():
+            if rule.rule_type != "shell_prefix" or not _rule_scope_matches(rule.trust_scope, trust):
+                continue
+            try:
+                rule_tokens = shlex.split(rule.pattern)
+            except ValueError:
+                continue
+            if rule_tokens and len(safe_argv) >= len(rule_tokens) and safe_argv[: len(rule_tokens)] == rule_tokens:
+                return rule
+        return None
+
+    def _match_dynamic_simple(self, rule_type: str, key: str, *, trust: TrustLevel) -> AllowlistRule | None:
+        for rule in self._dynamic_rules():
+            if rule.rule_type == rule_type and rule.pattern == key and _rule_scope_matches(rule.trust_scope, trust):
+                return rule
+        return None
 
     def evaluate(
         self,
@@ -342,6 +653,14 @@ class PolicyEngine:
             if in_workspace and trust == TrustLevel.TRUSTED and mode == "autonomous":
                 return PolicyDecision("auto_approve", "Autonomous trusted write inside workspace", summary)
 
+            matched_dir_rule = self._match_dynamic_file_dir(paths, trust=trust, cwd=effective_cwd)
+            if matched_dir_rule is not None:
+                return PolicyDecision(
+                    "auto_approve",
+                    f"Saved allowlist rule [{matched_dir_rule.id}]: {matched_dir_rule.label}",
+                    summary,
+                )
+
             why = (
                 "Untrusted event triggered file write"
                 if trust == TrustLevel.UNTRUSTED
@@ -363,32 +682,32 @@ class PolicyEngine:
                 ):
                     return PolicyDecision("auto_approve", "Allowlisted trusted daemon command", summary)
 
-            # Quote-aware safe single-command check for configured Android actions
+            # Quote-aware safe single-command check for configured & dynamically allowlisted commands
             # (Android notification keys legitimately contain `|`, e.g. --key "0|com.pkg|1|null|100",
             # and `android call ... --params '{...}'` passes JSON safely inside quotes).
-            if mode in ("hybrid", "autonomous") and self._allow_android_trusted:
-                safe_argv = parse_safe_single_command(cmd)
-                if safe_argv is not None:
-                    android_action = _extract_android_action(safe_argv)
-                    if android_action:
-                        out_path = _extract_cli_out_path(safe_argv)
-                        if out_path is not None:
-                            if not out_path.strip():
-                                return PolicyDecision("ask", "Android --out path is empty", summary)
-                            blocked, reason = is_sensitive_path(
-                                out_path,
-                                home_dir=self.home_dir,
-                                cwd=effective_cwd,
-                                extra_deny_patterns=self.cfg.deny_path_patterns,
+            safe_argv = parse_safe_single_command(cmd)
+            if safe_argv is not None:
+                android_action = _extract_android_action(safe_argv)
+                if android_action:
+                    out_path = _extract_cli_out_path(safe_argv)
+                    if out_path is not None:
+                        if not out_path.strip():
+                            return PolicyDecision("ask", "Android --out path is empty", summary)
+                        blocked, reason = is_sensitive_path(
+                            out_path,
+                            home_dir=self.home_dir,
+                            cwd=effective_cwd,
+                            extra_deny_patterns=self.cfg.deny_path_patterns,
+                        )
+                        if blocked:
+                            return PolicyDecision("deny", reason, summary)
+                        if not is_within_dir(out_path, self.workspace_dir, cwd=effective_cwd):
+                            return PolicyDecision(
+                                "ask",
+                                f"Android output path outside workspace requires approval ({out_path})",
+                                summary,
                             )
-                            if blocked:
-                                return PolicyDecision("deny", reason, summary)
-                            if not is_within_dir(out_path, self.workspace_dir, cwd=effective_cwd):
-                                return PolicyDecision(
-                                    "ask",
-                                    f"Android output path outside workspace requires approval ({out_path})",
-                                    summary,
-                                )
+                    if mode in ("hybrid", "autonomous") and self._allow_android_trusted:
                         if android_action in self._allow_android_untrusted:
                             return PolicyDecision(
                                 "auto_approve",
@@ -401,6 +720,21 @@ class PolicyEngine:
                                 f"Allowlisted trusted Android action ({android_action})",
                                 summary,
                             )
+                    matched_and = self._match_dynamic_android_action(android_action, trust=trust)
+                    if matched_and is not None:
+                        return PolicyDecision(
+                            "auto_approve",
+                            f"Saved allowlist rule [{matched_and.id}]: {matched_and.label}",
+                            summary,
+                        )
+                else:
+                    matched_sh = self._match_dynamic_shell_prefix(safe_argv, trust=trust)
+                    if matched_sh is not None:
+                        return PolicyDecision(
+                            "auto_approve",
+                            f"Saved allowlist rule [{matched_sh.id}]: {matched_sh.label}",
+                            summary,
+                        )
 
             if mode == "autonomous" and trust == TrustLevel.TRUSTED:
                 return PolicyDecision("auto_approve", "Autonomous trusted shell command", summary)
@@ -417,6 +751,13 @@ class PolicyEngine:
             canonical = _canonical_mcp_name(tool_name, tool_args)
             if canonical in self.cfg.allow_read_mcp_tools:
                 return PolicyDecision("auto_approve", f"Allowlisted read-only MCP tool ({canonical})", summary)
+            matched_mcp = self._match_dynamic_simple("mcp_tool", canonical, trust=trust)
+            if matched_mcp is not None:
+                return PolicyDecision(
+                    "auto_approve",
+                    f"Saved allowlist rule [{matched_mcp.id}]: {matched_mcp.label}",
+                    summary,
+                )
             if mode == "autonomous" and trust == TrustLevel.TRUSTED:
                 return PolicyDecision("auto_approve", f"Autonomous trusted MCP call ({canonical})", summary)
             return PolicyDecision("ask", f"MCP tool call ({canonical}) requires approval", summary)
@@ -425,9 +766,23 @@ class PolicyEngine:
         if tool_name in SUBAGENT_TOOLS:
             if trust == TrustLevel.TRUSTED and mode in ("hybrid", "autonomous"):
                 return PolicyDecision("auto_approve", "Trusted subagent delegation", summary)
+            matched_sub = self._match_dynamic_simple("tool", tool_name, trust=trust)
+            if matched_sub is not None:
+                return PolicyDecision(
+                    "auto_approve",
+                    f"Saved allowlist rule [{matched_sub.id}]: {matched_sub.label}",
+                    summary,
+                )
             return PolicyDecision("ask", "Subagent delegation from untrusted/strict context requires approval", summary)
 
         # 9. Everything else (browser mutations, workflows, image gen, etc.).
+        matched_tool = self._match_dynamic_simple("tool", tool_name, trust=trust)
+        if matched_tool is not None:
+            return PolicyDecision(
+                "auto_approve",
+                f"Saved allowlist rule [{matched_tool.id}]: {matched_tool.label}",
+                summary,
+            )
         if mode == "autonomous" and trust == TrustLevel.TRUSTED:
             return PolicyDecision("auto_approve", "Autonomous trusted tool call", summary)
         return PolicyDecision("ask", f"Tool {tool_name} requires user approval", summary)

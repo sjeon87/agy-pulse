@@ -26,10 +26,16 @@ data class ApprovalNotificationContent(
     val publicText: String,
 )
 
+data class ParsedApprovalAction(
+    val approved: Boolean,
+    val always: Boolean,
+)
+
 object ApprovalNotificationHelper {
     const val APPROVAL_NOTIFICATION_ID = 3001
 
     const val ACTION_APPROVE = "com.agypulse.companion.action.APPROVAL_APPROVE"
+    const val ACTION_APPROVE_ALWAYS = "com.agypulse.companion.action.APPROVAL_APPROVE_ALWAYS"
     const val ACTION_REJECT = "com.agypulse.companion.action.APPROVAL_REJECT"
 
     const val EXTRA_APPROVAL_ID = "extra_approval_id"
@@ -39,11 +45,15 @@ object ApprovalNotificationHelper {
     const val EXTRA_REASON = "extra_reason"
     const val EXTRA_TURN_SOURCE = "extra_turn_source"
     const val EXTRA_TURN_TRUST = "extra_turn_trust"
+    const val EXTRA_CAN_ALWAYS_ALLOW = "extra_can_always_allow"
+    const val EXTRA_ALLOW_RULE_LABEL = "extra_allow_rule_label"
+    const val EXTRA_ALLOW_RULE_SCOPE = "extra_allow_rule_scope"
     const val EXTRA_TIMESTAMP_MS = "extra_timestamp_ms"
 
     internal const val SLOT_OPEN = 0
     internal const val SLOT_APPROVE = 1
     internal const val SLOT_REJECT = 2
+    internal const val SLOT_APPROVE_ALWAYS = 3
 
     fun approvalNotificationTag(approvalId: String): String = "approval:${approvalId.trim()}"
 
@@ -58,11 +68,14 @@ object ApprovalNotificationHelper {
         return (base * 4) + (slot and 0x3)
     }
 
-    fun parseActionDecision(action: String?): Boolean? = when (action) {
-        ACTION_APPROVE -> true
-        ACTION_REJECT -> false
+    fun parseApprovalAction(action: String?): ParsedApprovalAction? = when (action) {
+        ACTION_APPROVE -> ParsedApprovalAction(approved = true, always = false)
+        ACTION_APPROVE_ALWAYS -> ParsedApprovalAction(approved = true, always = true)
+        ACTION_REJECT -> ParsedApprovalAction(approved = false, always = false)
         else -> null
     }
+
+    fun parseActionDecision(action: String?): Boolean? = parseApprovalAction(action)?.approved
 
     fun formatApprovalContent(
         frame: IncomingServerFrame.ApprovalRequestFrame,
@@ -93,6 +106,14 @@ object ApprovalNotificationHelper {
             if (frame.reason.isNotBlank()) {
                 add("사유: ${frame.reason.trim().take(200)}")
             }
+            if (frame.canAlwaysAllow && frame.allowRuleLabel.isNotBlank()) {
+                val scopeLabel = if (frame.allowRuleScope.equals("any", ignoreCase = true)) {
+                    "비신뢰 포함"
+                } else {
+                    "신뢰 턴"
+                }
+                add("항상 허용 시: ${frame.allowRuleLabel.trim().take(120)} ($scopeLabel)")
+            }
             add("출처: $source ($trustLabel)")
             if (frame.approvalId.isNotBlank()) {
                 add("ID: ${frame.approvalId.trim()}")
@@ -112,9 +133,14 @@ object ApprovalNotificationHelper {
     fun formatSendingContent(
         frame: IncomingServerFrame.ApprovalRequestFrame,
         approved: Boolean,
+        always: Boolean = false,
     ): Pair<String, String> {
         val tool = frame.toolName.trim().ifBlank { "tool" }
-        val title = if (approved) "승인 전송 중… ($tool)" else "거절 전송 중… ($tool)"
+        val title = when {
+            approved && always -> "항상 허용 전송 중… ($tool)"
+            approved -> "승인 전송 중… ($tool)"
+            else -> "거절 전송 중… ($tool)"
+        }
         val body = "agy-pulse 데몬에 연결하여 응답을 전송하는 중입니다…"
         return title to body
     }
@@ -138,8 +164,8 @@ object ApprovalNotificationHelper {
 
         val content = formatApprovalContent(frame, errorBanner = errorBanner)
         val openPending = buildOpenChatPendingIntent(context, approvalId)
-        val approvePending = buildDecisionPendingIntent(context, frame, approved = true)
-        val rejectPending = buildDecisionPendingIntent(context, frame, approved = false)
+        val approvePending = buildDecisionPendingIntent(context, frame, approved = true, always = false)
+        val rejectPending = buildDecisionPendingIntent(context, frame, approved = false, always = false)
 
         val approveAction = NotificationCompat.Action.Builder(
             R.drawable.ic_action_approve,
@@ -149,6 +175,20 @@ object ApprovalNotificationHelper {
             .setShowsUserInterface(false)
             .setAuthenticationRequired(true)
             .build()
+
+        val alwaysAction = if (frame.canAlwaysAllow) {
+            val alwaysPending = buildDecisionPendingIntent(context, frame, approved = true, always = true)
+            NotificationCompat.Action.Builder(
+                R.drawable.ic_action_approve,
+                "🔓 항상 허용",
+                alwaysPending,
+            )
+                .setShowsUserInterface(false)
+                .setAuthenticationRequired(true)
+                .build()
+        } else {
+            null
+        }
 
         val rejectAction = NotificationCompat.Action.Builder(
             R.drawable.ic_action_reject,
@@ -187,7 +227,11 @@ object ApprovalNotificationHelper {
             .setPublicVersion(publicVersion)
             .setContentIntent(openPending)
             .addAction(approveAction)
-            .addAction(rejectAction)
+
+        if (alwaysAction != null) {
+            builder.addAction(alwaysAction)
+        }
+        builder.addAction(rejectAction)
 
         if (!content.subText.isNullOrBlank()) {
             builder.setSubText(content.subText)
@@ -201,11 +245,12 @@ object ApprovalNotificationHelper {
         context: Context,
         frame: IncomingServerFrame.ApprovalRequestFrame,
         approved: Boolean,
+        always: Boolean = false,
     ) {
         val approvalId = frame.approvalId.trim()
         if (approvalId.isEmpty() || !hasNotificationPermission(context)) return
 
-        val (title, body) = formatSendingContent(frame, approved)
+        val (title, body) = formatSendingContent(frame, approved, always)
         val openPending = buildOpenChatPendingIntent(context, approvalId)
         val notif = NotificationCompat.Builder(context, AgyPulseApp.APPROVAL_ALERTS_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_pulse_status)
@@ -242,6 +287,9 @@ object ApprovalNotificationHelper {
             reason = intent.getStringExtra(EXTRA_REASON).orEmpty(),
             turnSource = intent.getStringExtra(EXTRA_TURN_SOURCE).orEmpty(),
             turnTrust = intent.getStringExtra(EXTRA_TURN_TRUST).orEmpty().ifBlank { "untrusted" },
+            canAlwaysAllow = intent.getBooleanExtra(EXTRA_CAN_ALWAYS_ALLOW, false),
+            allowRuleLabel = intent.getStringExtra(EXTRA_ALLOW_RULE_LABEL).orEmpty(),
+            allowRuleScope = intent.getStringExtra(EXTRA_ALLOW_RULE_SCOPE).orEmpty(),
             timestampMs = intent.getLongExtra(EXTRA_TIMESTAMP_MS, System.currentTimeMillis()),
         )
     }
@@ -265,11 +313,17 @@ object ApprovalNotificationHelper {
         context: Context,
         frame: IncomingServerFrame.ApprovalRequestFrame,
         approved: Boolean,
+        always: Boolean,
     ): PendingIntent {
         val approvalId = frame.approvalId.trim()
+        val (actionName, verb, slot) = when {
+            approved && always -> Triple(ACTION_APPROVE_ALWAYS, "approve_always", SLOT_APPROVE_ALWAYS)
+            approved -> Triple(ACTION_APPROVE, "approve", SLOT_APPROVE)
+            else -> Triple(ACTION_REJECT, "reject", SLOT_REJECT)
+        }
         val intent = Intent(context, ApprovalActionReceiver::class.java).apply {
-            action = if (approved) ACTION_APPROVE else ACTION_REJECT
-            data = Uri.parse(actionUriString(approvalId, if (approved) "approve" else "reject"))
+            action = actionName
+            data = Uri.parse(actionUriString(approvalId, verb))
             putExtra(EXTRA_APPROVAL_ID, approvalId)
             putExtra(EXTRA_LANE, frame.lane)
             putExtra(EXTRA_TOOL_NAME, frame.toolName)
@@ -277,11 +331,14 @@ object ApprovalNotificationHelper {
             putExtra(EXTRA_REASON, frame.reason.take(300))
             putExtra(EXTRA_TURN_SOURCE, frame.turnSource)
             putExtra(EXTRA_TURN_TRUST, frame.turnTrust)
+            putExtra(EXTRA_CAN_ALWAYS_ALLOW, frame.canAlwaysAllow)
+            putExtra(EXTRA_ALLOW_RULE_LABEL, frame.allowRuleLabel.take(160))
+            putExtra(EXTRA_ALLOW_RULE_SCOPE, frame.allowRuleScope)
             putExtra(EXTRA_TIMESTAMP_MS, frame.timestampMs)
         }
         return PendingIntent.getBroadcast(
             context,
-            requestCodeFor(approvalId, if (approved) SLOT_APPROVE else SLOT_REJECT),
+            requestCodeFor(approvalId, slot),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )

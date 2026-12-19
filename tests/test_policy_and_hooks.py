@@ -206,3 +206,190 @@ def test_ensure_workspaces_installs_memory_autoload_rule(tmp_path: Path) -> None
     rule_path.write_text(custom, encoding="utf-8")
     ensure_workspaces(cfg)
     assert rule_path.read_text(encoding="utf-8") == custom
+
+
+def test_dynamic_allowlist_smart_rules_context_scope_and_safety_guards(tmp_path: Path) -> None:
+    home = tmp_path / "pulse_home"
+    ws = home / "workspace"
+    (ws / "notes").mkdir(parents=True)
+    proj = tmp_path / "project" / "src"
+    proj.mkdir(parents=True)
+
+    store = PulseStore(home / "pulse.db")
+    try:
+        engine = PolicyEngine(PolicyConfig(mode="hybrid"), home_dir=home, workspace_dir=ws, store=store)
+
+        # 1. Smart rule derivation per tool category
+        and_spec = engine.derive_allowlist_rule(
+            tool_name="run_command",
+            tool_args={"CommandLine": 'agy-pulse android call ui.tap --params \'{"x":100,"y":200}\''},
+            trust=TrustLevel.TRUSTED,
+        )
+        assert and_spec is not None
+        assert and_spec.rule_type == "android_action"
+        assert and_spec.pattern == "ui.tap"
+        assert and_spec.trust_scope == "trusted"
+
+        # Android --out outside workspace must NOT produce a blanket allowlist rule
+        bad_out_spec = engine.derive_allowlist_rule(
+            tool_name="run_command",
+            tool_args={"CommandLine": f"agy-pulse android call screen.capture --out {tmp_path / 'leak.jpg'}"},
+            trust=TrustLevel.TRUSTED,
+        )
+        assert bad_out_spec is None
+
+        sh_spec = engine.derive_allowlist_rule(
+            tool_name="run_command",
+            tool_args={"CommandLine": 'himalaya message write --account personal --to a@b.com'},
+            trust=TrustLevel.TRUSTED,
+        )
+        assert sh_spec is not None
+        assert sh_spec.rule_type == "shell_prefix"
+        assert sh_spec.pattern == "himalaya message write"
+
+        uv_spec = engine.derive_allowlist_rule(
+            tool_name="run_command",
+            tool_args={"CommandLine": "uv run pytest tests/test_a.py"},
+            trust=TrustLevel.TRUSTED,
+        )
+        assert uv_spec is not None and uv_spec.pattern == "uv run pytest"
+
+        py_script_spec = engine.derive_allowlist_rule(
+            tool_name="run_command",
+            tool_args={"CommandLine": "python3 scripts/sync.py --dry-run"},
+            trust=TrustLevel.TRUSTED,
+        )
+        assert py_script_spec is not None and py_script_spec.pattern == "python3 scripts/sync.py"
+
+        # Codex-style single shell wrapper unwraps to the inner safe Android action
+        codex_and_spec = engine.derive_allowlist_rule(
+            tool_name="commandExecution",
+            tool_args={"command": ["/bin/zsh", "-lc", 'agy-pulse android call ui.tap --params \'{"x":10,"y":20}\'']},
+            trust=TrustLevel.TRUSTED,
+        )
+        assert codex_and_spec is not None
+        assert codex_and_spec.rule_type == "android_action"
+        assert codex_and_spec.pattern == "ui.tap"
+
+        # Unsafe / compound / interpreter inline commands MUST NOT get always-allow rules
+        for dangerous_cmd in (
+            "rm -rf /tmp/foo",
+            "sudo reboot",
+            "bash script.sh",
+            "bash -c 'rm -rf /tmp/a'",
+            "bash -c 'bash -c \"echo hi\"'",
+            "python3 -c 'import os'",
+            "curl -X POST https://example.com",
+            "git commit -m 'hi'; rm -rf /tmp/x",
+            "git commit -m \"$(whoami)\"",
+        ):
+            assert (
+                engine.derive_allowlist_rule(
+                    tool_name="run_command",
+                    tool_args={"CommandLine": dangerous_cmd},
+                    trust=TrustLevel.TRUSTED,
+                )
+                is None
+            ), f"Expected no allowlist rule for: {dangerous_cmd}"
+
+        mcp_spec = engine.derive_allowlist_rule(
+            tool_name="call_mcp_tool",
+            tool_args={"ServerName": "paseo", "ToolName": "send_agent_prompt"},
+            trust=TrustLevel.UNTRUSTED,
+        )
+        assert mcp_spec is not None
+        assert mcp_spec.rule_type == "mcp_tool"
+        assert mcp_spec.pattern == "paseo/send_agent_prompt"
+        assert mcp_spec.trust_scope == "any"
+
+        file_spec = engine.derive_allowlist_rule(
+            tool_name="write_file",
+            tool_args={"Path": str(proj / "app.py")},
+            trust=TrustLevel.TRUSTED,
+        )
+        assert file_spec is not None
+        assert file_spec.rule_type == "file_dir"
+        assert file_spec.pattern == str(proj.resolve())
+
+        # Refuses overly broad home directory file_dir rule
+        assert (
+            engine.derive_allowlist_rule(
+                tool_name="write_file",
+                tool_args={"Path": str(Path.home() / "top_level.txt")},
+                trust=TrustLevel.TRUSTED,
+            )
+            is None
+        )
+
+        # 2. Save trusted android_action rule -> matches trusted, still asks on untrusted
+        rule = store.add_allowlist_rule(
+            rule_type=and_spec.rule_type,
+            pattern=and_spec.pattern,
+            trust_scope=and_spec.trust_scope,
+            label=and_spec.label,
+            created_by="android:test",
+        )
+        tap_args = {"CommandLine": 'agy-pulse android call ui.tap --params \'{"x":500,"y":900}\''}
+        assert (
+            engine.evaluate(lane="main", tool_name="run_command", tool_args=tap_args, turn=_turn(TrustLevel.TRUSTED), kill_switch=False).action
+            == "auto_approve"
+        )
+        assert (
+            engine.evaluate(lane="main", tool_name="run_command", tool_args=tap_args, turn=_turn(TrustLevel.UNTRUSTED, "email"), kill_switch=False).action
+            == "ask"
+        )
+        # Kill switch & metacharacters still block even when allowlisted
+        assert (
+            engine.evaluate(lane="main", tool_name="run_command", tool_args=tap_args, turn=_turn(TrustLevel.TRUSTED), kill_switch=True).action
+            == "deny"
+        )
+        assert (
+            engine.evaluate(
+                lane="main",
+                tool_name="run_command",
+                tool_args={"CommandLine": 'agy-pulse android call ui.tap --params \'{"x":1}\'; rm -rf /tmp/a'},
+                turn=_turn(TrustLevel.TRUSTED),
+                kill_switch=False,
+            ).action
+            == "ask"
+        )
+
+        # 3. Upgrading the same rule from an untrusted approval widens trust_scope to "any"
+        upgraded = store.add_allowlist_rule(
+            rule_type="android_action",
+            pattern="ui.tap",
+            trust_scope="any",
+            label="안드로이드 ui.tap",
+            created_by="android:test",
+        )
+        assert upgraded.id == rule.id
+        assert upgraded.trust_scope == "any"
+        assert (
+            engine.evaluate(lane="main", tool_name="run_command", tool_args=tap_args, turn=_turn(TrustLevel.UNTRUSTED, "email"), kill_switch=False).action
+            == "auto_approve"
+        )
+
+        # 4. File dir rule allows files in proj/src, never allows .env
+        store.add_allowlist_rule(
+            rule_type=file_spec.rule_type,
+            pattern=file_spec.pattern,
+            trust_scope=file_spec.trust_scope,
+            label=file_spec.label,
+        )
+        assert (
+            engine.evaluate(lane="main", tool_name="write_file", tool_args={"Path": str(proj / "sub" / "x.py")}, turn=_turn(TrustLevel.TRUSTED), kill_switch=False).action
+            == "auto_approve"
+        )
+        assert (
+            engine.evaluate(lane="main", tool_name="write_file", tool_args={"Path": str(proj / ".env")}, turn=_turn(TrustLevel.TRUSTED), kill_switch=False).action
+            == "deny"
+        )
+
+        # 5. Deletion immediately revokes auto-approval
+        assert store.delete_allowlist_rule(rule.id[:8]) is not None
+        assert (
+            engine.evaluate(lane="main", tool_name="run_command", tool_args=tap_args, turn=_turn(TrustLevel.TRUSTED), kill_switch=False).action
+            == "ask"
+        )
+    finally:
+        store.close()

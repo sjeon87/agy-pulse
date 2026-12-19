@@ -46,6 +46,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.Button
@@ -100,6 +101,7 @@ private data class QuickSlashCommand(
 
 private val QUICK_COMMANDS = listOf(
     QuickSlashCommand("/status", "/status"),
+    QuickSlashCommand("/allowlist", "/allowlist"),
     QuickSlashCommand("/digest", "/digest"),
     QuickSlashCommand("/android status", "/android status"),
     QuickSlashCommand("/android notifs", "/android notifs"),
@@ -122,7 +124,7 @@ fun ChatScreen(
     onAttachUris: (List<Uri>) -> Unit,
     onRemoveAttachment: (Int) -> Unit,
     onDismissAttachmentError: () -> Unit,
-    onDecideApproval: (approvalId: String, approved: Boolean) -> Unit,
+    onDecideApproval: (approvalId: String, approved: Boolean, always: Boolean) -> Unit,
     onClearChat: () -> Unit,
 ) {
     val c = PulseThemeColors
@@ -181,8 +183,9 @@ fun ChatScreen(
                     "approval" -> ApprovalCardItem(
                         msg = msg,
                         timeFmt = timeFmt,
-                        onApprove = { onDecideApproval(msg.approvalId, true) },
-                        onReject = { onDecideApproval(msg.approvalId, false) },
+                        onApprove = { onDecideApproval(msg.approvalId, true, false) },
+                        onApproveAlways = { onDecideApproval(msg.approvalId, true, true) },
+                        onReject = { onDecideApproval(msg.approvalId, false, false) },
                     )
                     "proactive" -> ProactiveMessageCard(
                         msg = msg,
@@ -754,6 +757,7 @@ private fun ApprovalCardItem(
     msg: ChatMessageEntity,
     timeFmt: SimpleDateFormat,
     onApprove: () -> Unit,
+    onApproveAlways: () -> Unit,
     onReject: () -> Unit,
 ) {
     val c = PulseThemeColors
@@ -820,36 +824,64 @@ private fun ApprovalCardItem(
             )
         }
 
+        if (isPending && msg.approvalRuleLabel.isNotBlank()) {
+            Spacer(Modifier.height(4.dp))
+            val scopeText = if (msg.approvalRuleScope == "any") "비신뢰 포함" else "신뢰 턴"
+            Text(
+                text = "항상 허용 시: ${msg.approvalRuleLabel} ($scopeText)",
+                style = MaterialTheme.typography.labelSmall,
+                color = c.textMuted,
+            )
+        }
+
         Spacer(Modifier.height(10.dp))
 
         if (isPending) {
-            Row(
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Button(
-                    onClick = onApprove,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = c.emerald,
-                        contentColor = Color(0xFF042117),
-                    ),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(17.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text("승인", fontWeight = FontWeight.Bold)
+                    Button(
+                        onClick = onApprove,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = c.emerald,
+                            contentColor = Color(0xFF042117),
+                        ),
+                    ) {
+                        Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("승인", fontWeight = FontWeight.Bold)
+                    }
+                    OutlinedButton(
+                        onClick = onReject,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, c.crimsonBorder),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = c.crimson),
+                    ) {
+                        Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("거절", fontWeight = FontWeight.Bold)
+                    }
                 }
-                OutlinedButton(
-                    onClick = onReject,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, c.crimsonBorder),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = c.crimson),
-                ) {
-                    Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(17.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text("거절", fontWeight = FontWeight.Bold)
+                if (msg.approvalRuleLabel.isNotBlank()) {
+                    OutlinedButton(
+                        onClick = onApproveAlways,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, c.emeraldBorder),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = c.emerald),
+                    ) {
+                        Icon(Icons.Default.LockOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("승인하고 더 이상 묻지 않기", fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
         } else {

@@ -22,7 +22,7 @@ from agy_pulse.types import ApprovalRequest, Event, Priority, TrustLevel
 log = logging.getLogger(__name__)
 
 CommandHandler = Callable[[str, str, str], Awaitable[str | None]]  # (chat_id, cmd, arg_text) -> reply
-ApprovalCallbackHandler = Callable[[str, bool, str], Awaitable[str]]  # (req_id, approved, actor) -> toast text
+ApprovalCallbackHandler = Callable[..., Awaitable[str]]  # (req_id, approved, actor, always=False) -> toast text
 EmitFn = Callable[[Event], Awaitable[None]]
 
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -201,21 +201,27 @@ class TelegramClient:
         if not target or not self.is_configured:
             return
         trust_badge = "⚠️ 외부/비신뢰 이벤트" if req.turn_trust == TrustLevel.UNTRUSTED else "👤 신뢰 컨텍스트"
+        rule_line = ""
+        if req.can_always_allow:
+            scope_txt = "비신뢰 포함" if req.allow_rule_trust_scope == "any" else "신뢰 턴"
+            rule_line = f"• 항상 허용 시: {req.allow_rule_label} ({scope_txt})\n"
         text = (
             f"🔐 도구 실행 승인 요청 [{req.id}]\n"
             f"• 출처: {req.turn_source} ({trust_badge})\n"
             f"• 사유: {req.reason}\n"
-            f"• 내용: {req.summary}\n\n"
+            f"• 내용: {req.summary}\n"
+            f"{rule_line}\n"
             f"버튼을 누르거나 `/approve {req.id}` / `/reject {req.id}`로 응답하세요."
         )
-        markup = {
-            "inline_keyboard": [
-                [
-                    {"text": "✅ 승인", "callback_data": f"apr:{req.id}:ok"},
-                    {"text": "❌ 거절", "callback_data": f"apr:{req.id}:no"},
-                ]
+        rows = [
+            [
+                {"text": "✅ 승인", "callback_data": f"apr:{req.id}:ok"},
+                {"text": "❌ 거절", "callback_data": f"apr:{req.id}:no"},
             ]
-        }
+        ]
+        if req.can_always_allow:
+            rows.append([{"text": "🔓 승인하고 더 이상 묻지 않기", "callback_data": f"apr:{req.id}:always"}])
+        markup = {"inline_keyboard": rows}
         msg_id = await self.send_message(text, chat_id=target, reply_markup=markup)
         if msg_id is not None:
             self._approval_messages[req.id] = (target, msg_id, text)
@@ -393,8 +399,11 @@ class TelegramClient:
             parts = data.split(":")
             if len(parts) == 3:
                 req_id, decision = parts[1], parts[2]
-                approved = decision == "ok"
-                toast = await on_approval_callback(req_id, approved, f"telegram:{from_user}")
+                if decision == "always":
+                    toast = await on_approval_callback(req_id, True, f"telegram:{from_user}", True)
+                else:
+                    approved = decision == "ok"
+                    toast = await on_approval_callback(req_id, approved, f"telegram:{from_user}", False)
                 await self.answer_callback_query(cb_id, toast)
 
     async def _handle_message(

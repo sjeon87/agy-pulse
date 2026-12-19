@@ -25,5 +25,7 @@ data class ChatMessageEntity(
     @ColumnInfo(name = "approval_id") val approvalId: String = "",
     @ColumnInfo(name = "approval_tool") val approvalTool: String = "",
     @ColumnInfo(name = "approval_reason") val approvalReason: String = "",
+    @ColumnInfo(name = "approval_rule_label") val approvalRuleLabel: String = "",
+    @ColumnInfo(name = "approval_rule_scope") val approvalRuleScope: String = "",
     @ColumnInfo(name = "timestamp_ms") val timestampMs: Long = System.currentTimeMillis(),
 )

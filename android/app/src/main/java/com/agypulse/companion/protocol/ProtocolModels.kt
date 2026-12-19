@@ -144,6 +144,9 @@ sealed interface IncomingServerFrame {
         val reason: String,
         val turnSource: String,
         val turnTrust: String,
+        val canAlwaysAllow: Boolean = false,
+        val allowRuleLabel: String = "",
+        val allowRuleScope: String = "",
         val timestampMs: Long,
     ) : IncomingServerFrame
 
@@ -312,11 +315,12 @@ object ProtocolCodec {
         put("receive_proactive", receiveProactive)
     }.toString()
 
-    fun encodeApprovalDecision(approvalId: String, approved: Boolean): String = buildJsonObject {
+    fun encodeApprovalDecision(approvalId: String, approved: Boolean, always: Boolean = false): String = buildJsonObject {
         put("v", ProtocolConstants.VERSION)
         put("type", "approval_decision")
         put("approval_id", approvalId)
         put("approved", approved)
+        put("always", always)
     }.toString()
 
     fun encodePing(tsMs: Long): String = buildJsonObject {
@@ -390,6 +394,9 @@ object ProtocolCodec {
                 reason = obj["reason"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                 turnSource = obj["turn_source"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                 turnTrust = obj["turn_trust"]?.jsonPrimitive?.contentOrNull ?: "untrusted",
+                canAlwaysAllow = obj["can_always_allow"]?.jsonPrimitive?.booleanOrNull ?: false,
+                allowRuleLabel = obj["allow_rule_label"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                allowRuleScope = obj["allow_rule_scope"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                 timestampMs = obj["timestamp_ms"]?.jsonPrimitive?.longOrNull ?: System.currentTimeMillis(),
             )
 

@@ -12,6 +12,8 @@ import threading
 from typing import Any
 import uuid
 
+from agy_pulse.types import AllowlistRule
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -153,6 +155,19 @@ class PulseStore:
                     created_at_ms INTEGER NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_android_chat_seq ON android_chat_messages(seq);
+
+                CREATE TABLE IF NOT EXISTS tool_allowlist (
+                    id TEXT PRIMARY KEY,
+                    rule_type TEXT NOT NULL,
+                    pattern TEXT NOT NULL,
+                    trust_scope TEXT NOT NULL DEFAULT 'trusted',
+                    label TEXT NOT NULL DEFAULT '',
+                    created_by TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    UNIQUE(rule_type, pattern)
+                );
+                CREATE INDEX IF NOT EXISTS idx_tool_allowlist_lookup
+                    ON tool_allowlist(rule_type, pattern);
                 """
             )
 
@@ -483,6 +498,112 @@ class PulseStore:
         with self._lock:
             row = self._conn.execute("SELECT COALESCE(MAX(seq), 0) AS m FROM android_chat_messages").fetchone()
             return int(row["m"]) if row else 0
+
+    # --- Dynamic Tool Allowlist ("Approve & Don't Ask Again") ---
+    def _row_to_allowlist_rule(self, r: sqlite3.Row) -> AllowlistRule:
+        return AllowlistRule(
+            id=str(r["id"]),
+            rule_type=str(r["rule_type"]),
+            pattern=str(r["pattern"]),
+            trust_scope=str(r["trust_scope"]),
+            label=str(r["label"]),
+            created_by=str(r["created_by"]),
+            created_at=str(r["created_at"]),
+        )
+
+    def add_allowlist_rule(
+        self,
+        *,
+        rule_type: str,
+        pattern: str,
+        trust_scope: str,
+        label: str,
+        created_by: str = "",
+    ) -> AllowlistRule:
+        scope = "any" if trust_scope == "any" else "trusted"
+        now = _now_iso()
+        with self._lock, self._conn:
+            existing = self._conn.execute(
+                "SELECT * FROM tool_allowlist WHERE rule_type = ? AND pattern = ?",
+                (rule_type, pattern),
+            ).fetchone()
+            if existing is not None:
+                merged_scope = "any" if (str(existing["trust_scope"]) == "any" or scope == "any") else "trusted"
+                merged_label = label or str(existing["label"])
+                self._conn.execute(
+                    """
+                    UPDATE tool_allowlist
+                    SET trust_scope = ?, label = ?, created_by = ?, created_at = ?
+                    WHERE id = ?
+                    """,
+                    (merged_scope, merged_label, created_by or str(existing["created_by"]), now, str(existing["id"])),
+                )
+                return AllowlistRule(
+                    id=str(existing["id"]),
+                    rule_type=rule_type,
+                    pattern=pattern,
+                    trust_scope=merged_scope,
+                    label=merged_label,
+                    created_by=created_by or str(existing["created_by"]),
+                    created_at=now,
+                )
+
+            rule_id = f"alw_{uuid.uuid4().hex[:8]}"
+            self._conn.execute(
+                """
+                INSERT INTO tool_allowlist(id, rule_type, pattern, trust_scope, label, created_by, created_at)
+                VALUES(?, ?, ?, ?, ?, ?, ?)
+                """,
+                (rule_id, rule_type, pattern, scope, label, created_by, now),
+            )
+            return AllowlistRule(
+                id=rule_id,
+                rule_type=rule_type,
+                pattern=pattern,
+                trust_scope=scope,
+                label=label,
+                created_by=created_by,
+                created_at=now,
+            )
+
+    def list_allowlist_rules(self) -> list[AllowlistRule]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM tool_allowlist ORDER BY created_at DESC, id ASC"
+            ).fetchall()
+            return [self._row_to_allowlist_rule(r) for r in rows]
+
+    def find_allowlist_rule(self, id_prefix: str) -> AllowlistRule | None:
+        prefix = id_prefix.strip()
+        if not prefix:
+            return None
+        with self._lock:
+            exact = self._conn.execute(
+                "SELECT * FROM tool_allowlist WHERE id = ?",
+                (prefix,),
+            ).fetchone()
+            if exact is not None:
+                return self._row_to_allowlist_rule(exact)
+            rows = self._conn.execute(
+                "SELECT * FROM tool_allowlist WHERE id LIKE ? ORDER BY created_at DESC LIMIT 2",
+                (f"{prefix}%",),
+            ).fetchall()
+            if len(rows) == 1:
+                return self._row_to_allowlist_rule(rows[0])
+            return None
+
+    def delete_allowlist_rule(self, id_prefix: str) -> AllowlistRule | None:
+        rule = self.find_allowlist_rule(id_prefix)
+        if rule is None:
+            return None
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM tool_allowlist WHERE id = ?", (rule.id,))
+        return rule
+
+    def clear_allowlist_rules(self) -> int:
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM tool_allowlist")
+            return int(cur.rowcount or 0)
 
     # --- Audit ---
     def audit(self, category: str, source: str, summary: str, details: dict[str, Any] | None = None) -> None:

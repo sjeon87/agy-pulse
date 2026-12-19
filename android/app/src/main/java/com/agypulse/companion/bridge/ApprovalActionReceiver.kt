@@ -9,7 +9,7 @@ class ApprovalActionReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent == null) return
-        val approved = ApprovalNotificationHelper.parseActionDecision(intent.action) ?: return
+        val parsed = ApprovalNotificationHelper.parseApprovalAction(intent.action) ?: return
         val frame = ApprovalNotificationHelper.extractFrameFromIntent(intent) ?: return
         val app = context.applicationContext as? AgyPulseApp ?: return
 
@@ -19,13 +19,15 @@ class ApprovalActionReceiver : BroadcastReceiver() {
         ) {
             val outcome = app.bridgeCoordinator.submitApprovalDecision(
                 approvalId = frame.approvalId,
-                approved = approved,
+                approved = parsed.approved,
+                always = parsed.always,
                 waitForReconnectMs = RECONNECT_WAIT_MS,
                 onWaitingForReconnect = {
                     ApprovalNotificationHelper.showApprovalSendingNotification(
                         context = app,
                         frame = frame,
-                        approved = approved,
+                        approved = parsed.approved,
+                        always = parsed.always,
                     )
                 },
             )

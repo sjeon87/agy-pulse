@@ -249,11 +249,12 @@ class PulseBridgeCoordinator(
         }
     }
 
-    fun sendApprovalDecision(approvalId: String, approved: Boolean) {
+    fun sendApprovalDecision(approvalId: String, approved: Boolean, always: Boolean = false) {
         scope.launch {
             val outcome = submitApprovalDecision(
                 approvalId = approvalId,
                 approved = approved,
+                always = always,
                 waitForReconnectMs = 0L,
             )
             if (outcome == ApprovalSendOutcome.OFFLINE) {
@@ -274,6 +275,7 @@ class PulseBridgeCoordinator(
     suspend fun submitApprovalDecision(
         approvalId: String,
         approved: Boolean,
+        always: Boolean = false,
         waitForReconnectMs: Long = 0L,
         onWaitingForReconnect: (() -> Unit)? = null,
     ): ApprovalSendOutcome {
@@ -289,8 +291,8 @@ class PulseBridgeCoordinator(
                 return ApprovalSendOutcome.ALREADY_RESOLVED
             }
 
-            if (trySendApprovalNow(cleanId, approved)) {
-                markOptimisticApprovalSent(cleanId, approved)
+            if (trySendApprovalNow(cleanId, approved, always)) {
+                markOptimisticApprovalSent(cleanId, approved, always)
                 return ApprovalSendOutcome.SENT
             }
 
@@ -307,8 +309,8 @@ class PulseBridgeCoordinator(
                     return ApprovalSendOutcome.ALREADY_RESOLVED
                 }
 
-                if (trySendApprovalNow(cleanId, approved)) {
-                    markOptimisticApprovalSent(cleanId, approved)
+                if (trySendApprovalNow(cleanId, approved, always)) {
+                    markOptimisticApprovalSent(cleanId, approved, always)
                     return ApprovalSendOutcome.SENT
                 }
             }
@@ -319,17 +321,22 @@ class PulseBridgeCoordinator(
         }
     }
 
-    private fun trySendApprovalNow(approvalId: String, approved: Boolean): Boolean {
+    private fun trySendApprovalNow(approvalId: String, approved: Boolean, always: Boolean): Boolean {
         val ws = activeSocket ?: return false
         if (!handshakeComplete) return false
-        return ws.send(ProtocolCodec.encodeApprovalDecision(approvalId, approved))
+        return ws.send(ProtocolCodec.encodeApprovalDecision(approvalId, approved, always))
     }
 
-    private suspend fun markOptimisticApprovalSent(approvalId: String, approved: Boolean) {
+    private suspend fun markOptimisticApprovalSent(approvalId: String, approved: Boolean, always: Boolean) {
+        val pendingReason = when {
+            approved && always -> "항상 허용 요청 전송됨…"
+            approved -> "승인 요청 전송됨…"
+            else -> "거절 요청 전송됨…"
+        }
         chatMessageDao.resolveApprovalIfPending(
             approvalId = approvalId,
             status = if (approved) "approved" else "rejected",
-            reason = if (approved) "승인 요청 전송됨…" else "거절 요청 전송됨…",
+            reason = pendingReason,
         )
         onCancelApprovalNotification(approvalId)
     }
@@ -601,6 +608,8 @@ class PulseBridgeCoordinator(
                             approvalId = frame.approvalId,
                             approvalTool = frame.toolName,
                             approvalReason = frame.reason,
+                            approvalRuleLabel = if (frame.canAlwaysAllow) frame.allowRuleLabel else "",
+                            approvalRuleScope = if (frame.canAlwaysAllow) frame.allowRuleScope else "",
                             timestampMs = frame.timestampMs,
                         ),
                     )

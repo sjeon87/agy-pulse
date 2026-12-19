@@ -84,7 +84,15 @@ class HookServer:
             except OSError:
                 pass
 
-    def resolve_approval(self, req_id_or_prefix: str, *, approved: bool, reason: str = "") -> ApprovalRequest | None:
+    def resolve_approval(
+        self,
+        req_id_or_prefix: str,
+        *,
+        approved: bool,
+        always: bool = False,
+        reason: str = "",
+        actor: str = "",
+    ) -> ApprovalRequest | None:
         matched_key: str | None = None
         if req_id_or_prefix in self._pending:
             matched_key = req_id_or_prefix
@@ -95,15 +103,59 @@ class HookServer:
         if matched_key is None:
             return None
         req, fut = self._pending.pop(matched_key)
+
+        final_reason = reason or ("Approved by user" if approved else "Rejected by user")
+        if approved and always:
+            if req.can_always_allow:
+                rule = self.store.add_allowlist_rule(
+                    rule_type=req.allow_rule_type,
+                    pattern=req.allow_rule_pattern,
+                    trust_scope=req.allow_rule_trust_scope or ("any" if req.turn_trust == TrustLevel.UNTRUSTED else "trusted"),
+                    label=req.allow_rule_label or req.allow_rule_pattern,
+                    created_by=actor or reason,
+                )
+                req.saved_rule_id = rule.id
+                self.store.audit(
+                    "tool.allowlist.add",
+                    actor or "user",
+                    f"{rule.label} ({rule.trust_scope}) [{rule.id}]",
+                    {
+                        "rule_id": rule.id,
+                        "rule_type": rule.rule_type,
+                        "pattern": rule.pattern,
+                        "trust_scope": rule.trust_scope,
+                        "approval_id": req.id,
+                    },
+                )
+                scope_label = "비신뢰 포함" if rule.trust_scope == "any" else "신뢰 턴"
+                who = f" ({actor})" if actor else ""
+                final_reason = f"항상 허용{who} · {rule.label} ({scope_label}, {rule.id})"
+            else:
+                who = f" ({actor})" if actor else ""
+                final_reason = f"1회 승인{who} · 안전상 항상 허용 규칙 미저장"
+
         if not fut.done():
-            fut.set_result((approved, reason or ("Approved by user" if approved else "Rejected by user")))
+            fut.set_result((approved, final_reason))
         return req
 
-    def resolve_single_pending(self, *, approved: bool, reason: str = "") -> ApprovalRequest | None:
+    def resolve_single_pending(
+        self,
+        *,
+        approved: bool,
+        always: bool = False,
+        reason: str = "",
+        actor: str = "",
+    ) -> ApprovalRequest | None:
         if len(self._pending) != 1:
             return None
         only_id = next(iter(self._pending))
-        return self.resolve_approval(only_id, approved=approved, reason=reason)
+        return self.resolve_approval(
+            only_id,
+            approved=approved,
+            always=always,
+            reason=reason,
+            actor=actor,
+        )
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
@@ -168,6 +220,13 @@ class HookServer:
             self.store.audit("tool.deny", lane, decision.summary, {"reason": "No approval channel configured"})
             return {"decision": "deny", "reason": "No interactive approval channel configured"}
 
+        req_trust = turn.trust if turn else TrustLevel.UNTRUSTED
+        rule_spec = self.policy.derive_allowlist_rule(
+            tool_name=tool_name,
+            tool_args=tool_args,
+            trust=req_trust,
+            cwd=cwd,
+        )
         req = ApprovalRequest(
             id=f"apr_{uuid.uuid4().hex[:8]}",
             lane=lane,
@@ -176,7 +235,12 @@ class HookServer:
             summary=decision.summary,
             reason=decision.reason,
             turn_source=turn.source if turn else "unknown",
-            turn_trust=turn.trust if turn else TrustLevel.UNTRUSTED,
+            turn_trust=req_trust,
+            cwd=str(cwd) if cwd else "",
+            allow_rule_type=rule_spec.rule_type if rule_spec else "",
+            allow_rule_pattern=rule_spec.pattern if rule_spec else "",
+            allow_rule_trust_scope=rule_spec.trust_scope if rule_spec else "",
+            allow_rule_label=rule_spec.label if rule_spec else "",
         )
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[tuple[bool, str]] = loop.create_future()
