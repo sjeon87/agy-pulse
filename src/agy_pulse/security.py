@@ -67,6 +67,86 @@ def has_shell_metacharacters(command: str) -> bool:
     return bool(_SHELL_META_RE.search(command))
 
 
+_UNQUOTED_UNSAFE_CHARS: frozenset[str] = frozenset(";|&<>`$(){}\r\n")
+
+
+def parse_safe_single_command(command: str) -> list[str] | None:
+    """Parse a single POSIX shell command with strict injection guards.
+
+    Returns argv tokens only when the command contains:
+    - no newlines/carriage returns anywhere,
+    - no unquoted shell control/expansion operators (;, |, &, <, >, `, $, (, ), {, }),
+    - no command/variable expansion ($, `) inside double quotes,
+    - balanced quotes.
+
+    Literal characters like `|` inside quotes (e.g. Android notification keys
+    `--key "0|com.kakao.talk|123|null|10001"`) are preserved safely.
+    """
+    if not command or "\n" in command or "\r" in command:
+        return None
+
+    tokens: list[str] = []
+    buf: list[str] = []
+    in_token = False
+    state = "none"  # none | single | double
+    i = 0
+    n = len(command)
+
+    while i < n:
+        ch = command[i]
+        if state == "none":
+            if ch in (" ", "\t"):
+                if in_token:
+                    tokens.append("".join(buf))
+                    buf = []
+                    in_token = False
+            elif ch == "'":
+                state = "single"
+                in_token = True
+            elif ch == '"':
+                state = "double"
+                in_token = True
+            elif ch == "\\":
+                if i + 1 >= n:
+                    return None
+                i += 1
+                buf.append(command[i])
+                in_token = True
+            elif ch in _UNQUOTED_UNSAFE_CHARS:
+                return None
+            else:
+                buf.append(ch)
+                in_token = True
+        elif state == "single":
+            if ch == "'":
+                state = "none"
+            else:
+                buf.append(ch)
+        elif state == "double":
+            if ch == '"':
+                state = "none"
+            elif ch in ("$", "`"):
+                return None
+            elif ch == "\\":
+                if i + 1 >= n:
+                    return None
+                nxt = command[i + 1]
+                if nxt in ('"', "\\", "$", "`"):
+                    buf.append(nxt)
+                    i += 1
+                else:
+                    buf.append("\\")
+            else:
+                buf.append(ch)
+        i += 1
+
+    if state != "none":
+        return None
+    if in_token:
+        tokens.append("".join(buf))
+    return tokens if tokens else None
+
+
 def _resolve_path_safe(raw: str, cwd: Path | None = None) -> Path | None:
     s = raw.strip()
     if not s:

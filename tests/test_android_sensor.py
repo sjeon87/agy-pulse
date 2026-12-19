@@ -16,6 +16,7 @@ from agy_pulse.daemon import PulseDaemon
 from agy_pulse.doctor import run_doctor
 from agy_pulse.policy import PolicyEngine
 from agy_pulse.router import EventRouter
+from agy_pulse.security import parse_safe_single_command
 from agy_pulse.sensors.android import (
     PROTOCOL_VERSION,
     AndroidCommandError,
@@ -434,6 +435,85 @@ def test_policy_gates_android_read_vs_action_commands(tmp_path: Path) -> None:
         kill_switch=True,
     )
     assert d_ks.action == "deny"
+
+
+def test_parse_safe_single_command_and_android_action_allowlist(tmp_path: Path) -> None:
+    # 1. Safe quote-aware parsing allows `|` inside quotes (Android notification keys)
+    toks = parse_safe_single_command('agy-pulse android dismiss --key "0|com.kakao.talk|42|null|10234"')
+    assert toks == ["agy-pulse", "android", "dismiss", "--key", "0|com.kakao.talk|42|null|10234"]
+
+    toks_sq = parse_safe_single_command("agy-pulse android dismiss --key '0|com.app|1|tag$x|100'")
+    assert toks_sq == ["agy-pulse", "android", "dismiss", "--key", "0|com.app|1|tag$x|100"]
+
+    # Unsafe shell chaining, unquoted pipe, command substitution inside double quotes, newlines
+    for bad in (
+        'agy-pulse android dismiss --key "0|a|$(id)"',
+        'agy-pulse android dismiss --key "0|a|`whoami`"',
+        'agy-pulse android dismiss --key "0|a"; rm -rf /',
+        "agy-pulse android dismiss --key 0|id",
+        'agy-pulse android dismiss --key "0|a" && echo pwn',
+        'agy-pulse android dismiss --key "0|a"\nid',
+        'agy-pulse android dismiss --key "unclosed',
+    ):
+        assert parse_safe_single_command(bad) is None, f"Expected None for unsafe command: {bad}"
+
+    home = tmp_path / "home"
+    ws = home / "workspace"
+    (ws / "memory").mkdir(parents=True)
+
+    trusted = ActiveTurnContext(
+        lane="main",
+        turn_id="t1",
+        source="android_chat",
+        kind="android_chat.message",
+        trust=TrustLevel.TRUSTED,
+        summary="user",
+    )
+    untrusted = ActiveTurnContext(
+        lane="main",
+        turn_id="t2",
+        source="android",
+        kind="android.notification.posted",
+        trust=TrustLevel.UNTRUSTED,
+        summary="notif",
+    )
+
+    # 2. allow_android_actions = ["dismiss"] -> TRUSTED auto-approved (even with `|` key), UNTRUSTED still asks
+    eng_trusted_only = PolicyEngine(
+        PolicyConfig(mode="hybrid", allow_android_actions=["dismiss"]),
+        home_dir=home,
+        workspace_dir=ws,
+    )
+    dismiss_cmd = 'agy-pulse android dismiss --key "0|com.kakao.talk|42|null|10234"'
+    assert eng_trusted_only.evaluate(lane="main", tool_name="run_command", tool_args={"CommandLine": dismiss_cmd}, turn=trusted, kill_switch=False).action == "auto_approve"
+    assert eng_trusted_only.evaluate(lane="main", tool_name="run_command", tool_args={"CommandLine": dismiss_cmd}, turn=untrusted, kill_switch=False).action == "ask"
+    # Reply is still gated
+    assert eng_trusted_only.evaluate(lane="main", tool_name="run_command", tool_args={"CommandLine": 'agy-pulse android reply --key "0|a|1" --text "hi"'}, turn=trusted, kill_switch=False).action == "ask"
+
+    # 3. allow_untrusted_android_actions = ["dismiss"] -> BOTH trusted & untrusted auto-approved (incl. uv run & call)
+    eng_untrusted = PolicyEngine(
+        PolicyConfig(mode="hybrid", allow_untrusted_android_actions=["dismiss"]),
+        home_dir=home,
+        workspace_dir=ws,
+    )
+    for ok_cmd in (
+        dismiss_cmd,
+        "uv run agy-pulse android dismiss --key '0|com.shop|9|null|10100'",
+        'agy-pulse android call notification.dismiss --params \'{"key":"0|a|1"}\'',
+    ):
+        assert eng_untrusted.evaluate(lane="main", tool_name="run_command", tool_args={"CommandLine": ok_cmd}, turn=untrusted, kill_switch=False).action == "auto_approve"
+
+    # Spoofed binary path, injection, kill switch, strict mode all remain blocked/ask
+    assert eng_untrusted.evaluate(lane="main", tool_name="run_command", tool_args={"CommandLine": '/tmp/agy-pulse android dismiss --key "0|a|1"'}, turn=trusted, kill_switch=False).action == "ask"
+    assert eng_untrusted.evaluate(lane="main", tool_name="run_command", tool_args={"CommandLine": 'agy-pulse android dismiss --key "0|$(id)"'}, turn=trusted, kill_switch=False).action == "ask"
+    assert eng_untrusted.evaluate(lane="main", tool_name="run_command", tool_args={"CommandLine": dismiss_cmd}, turn=trusted, kill_switch=True).action == "deny"
+
+    eng_strict = PolicyEngine(
+        PolicyConfig(mode="strict", allow_untrusted_android_actions=["dismiss"]),
+        home_dir=home,
+        workspace_dir=ws,
+    )
+    assert eng_strict.evaluate(lane="main", tool_name="run_command", tool_args={"CommandLine": dismiss_cmd}, turn=trusted, kill_switch=False).action == "ask"
 
 
 def test_config_doctor_daemon_and_cli_android_integration(tmp_path: Path, monkeypatch, capsys) -> None:

@@ -103,6 +103,8 @@ class PolicyConfig:
             r"^agy-pulse\s+schedule\s+(add|list|pause|resume|delete)\b",
         ]
     )
+    allow_android_actions: list[str] = field(default_factory=list)
+    allow_untrusted_android_actions: list[str] = field(default_factory=list)
     allow_read_mcp_tools: list[str] = field(default_factory=list)
     deny_path_patterns: list[str] = field(default_factory=list)
 
@@ -401,6 +403,8 @@ mode = "hybrid"                 # hybrid | strict | autonomous
 approval_timeout_seconds = 240.0
 hook_timeout_seconds = 300
 allow_read_mcp_tools = []       # 예: ["paseo/list_agents", "paseo/get_agent_status"]
+allow_android_actions = []      # 신뢰 턴에서 승인 없이 실행할 안드로이드 행동 (예: ["dismiss"])
+allow_untrusted_android_actions = []  # 비신뢰 알림 턴에서도 승인 없이 실행할 행동 (예: ["dismiss"])
 
 [router]
 timezone = "Asia/Seoul"

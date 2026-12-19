@@ -243,7 +243,8 @@ LLM 트리아지나 메인 파이프를 깨우지 않고 데몬의 최신 기기
 2. **프롬프트 인젝션 격리**: 알림 이벤트는 기본적으로 `trust = "untrusted"`로 라우팅되어 트리아지 파이프(도구 완전 차단)를 먼저 거칩니다.
 3. **데몬 측 `PreToolUse` 정책 게이트**:
    - 읽기 전용 조회(`agy-pulse android devices|status|notifications|capabilities`): 자동 허용
-   - 쓰기/행동 명령(`agy-pulse android reply|dismiss|open|call`): 하이브리드 정책에 따라 **텔레그램 인라인 승인(`✅ 승인` / `❌ 거절`)** 필수, `/stop` 킬 스위치 활성 시 즉시 차단
+   - 쓰기/행동 명령(`agy-pulse android reply|dismiss|open|call`): 하이브리드 정책에 따라 **텔레그램/앱 인라인 승인(`✅ 승인` / `❌ 거절`)** 필수, `/stop` 킬 스위치 활성 시 즉시 차단
+   - 선택적 자동 허용: `[policy]`에서 `allow_android_actions = ["dismiss"]`(신뢰 턴) 또는 `allow_untrusted_android_actions = ["dismiss"]`(비신뢰 알림 턴 포함)를 지정하면, 따옴표 안전 셸 파서로 알림 키의 `|` 문자를 안전하게 검증한 뒤 승인 카드 없이 실행할 수 있습니다. (폰 측 전역/앱별 보안 스위치가 2차 방어선으로 계속 작동합니다.)
 4. **기기 측 안전 스위치**: 안드로이드 앱 설정의 **"원격 행동 허용"** 토글이 꺼져 있으면 읽기 전용 명령(`device.status`, `notifications.list`)만 허용하고 모든 `action` 종류 명령은 `ACTION_DISABLED`로 거절합니다.
 
 ---

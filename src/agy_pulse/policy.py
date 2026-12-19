@@ -15,6 +15,7 @@ from agy_pulse.security import (
     has_shell_metacharacters,
     is_sensitive_path,
     is_within_dir,
+    parse_safe_single_command,
 )
 from agy_pulse.types import ActiveTurnContext, TrustLevel
 
@@ -208,6 +209,35 @@ def summarize_tool_call(tool_name: str, args: dict[str, Any]) -> str:
     return f"{tool_name}: {compact}"
 
 
+_ANDROID_SUBCMD_TO_CANON: dict[str, str] = {
+    "reply": "notification.reply",
+    "dismiss": "notification.dismiss",
+    "open": "notification.open",
+}
+
+
+def _normalize_android_action_name(name: str) -> str:
+    low = name.strip().lower()
+    return _ANDROID_SUBCMD_TO_CANON.get(low, low)
+
+
+def _extract_android_action(argv: list[str]) -> str | None:
+    """Return canonical Android action name if argv is a safe `agy-pulse android <action>` invocation."""
+    idx = 0
+    if len(argv) >= 4 and argv[0] == "uv" and argv[1] == "run":
+        idx = 2
+    if len(argv) < idx + 3:
+        return None
+    if argv[idx] != "agy-pulse" or argv[idx + 1] != "android":
+        return None
+    sub = argv[idx + 2].strip().lower()
+    if sub in _ANDROID_SUBCMD_TO_CANON:
+        return _ANDROID_SUBCMD_TO_CANON[sub]
+    if sub == "call" and len(argv) >= idx + 4 and not argv[idx + 3].startswith("-"):
+        return _normalize_android_action_name(argv[idx + 3])
+    return None
+
+
 class PolicyEngine:
     """Evaluates PreToolUse tool calls under hybrid/strict/autonomous rules."""
 
@@ -218,6 +248,12 @@ class PolicyEngine:
         self.memory_dir = (self.workspace_dir / "memory").resolve()
         self._read_cmd_res = [re.compile(p) for p in cfg.allow_read_commands]
         self._trusted_cmd_res = [re.compile(p) for p in cfg.allow_trusted_commands]
+        self._allow_android_untrusted = {
+            _normalize_android_action_name(a) for a in cfg.allow_untrusted_android_actions if str(a).strip()
+        }
+        self._allow_android_trusted = self._allow_android_untrusted | {
+            _normalize_android_action_name(a) for a in cfg.allow_android_actions if str(a).strip()
+        }
 
     def evaluate(
         self,
@@ -303,6 +339,26 @@ class PolicyEngine:
                     and any(rx.search(cmd) for rx in self._trusted_cmd_res)
                 ):
                     return PolicyDecision("auto_approve", "Allowlisted trusted daemon command", summary)
+
+            # Quote-aware safe single-command check for configured Android actions
+            # (Android notification keys legitimately contain `|`, e.g. --key "0|com.pkg|1|null|100").
+            if mode in ("hybrid", "autonomous") and self._allow_android_trusted:
+                safe_argv = parse_safe_single_command(cmd)
+                if safe_argv is not None:
+                    android_action = _extract_android_action(safe_argv)
+                    if android_action:
+                        if android_action in self._allow_android_untrusted:
+                            return PolicyDecision(
+                                "auto_approve",
+                                f"Allowlisted Android action ({android_action})",
+                                summary,
+                            )
+                        if trust == TrustLevel.TRUSTED and android_action in self._allow_android_trusted:
+                            return PolicyDecision(
+                                "auto_approve",
+                                f"Allowlisted trusted Android action ({android_action})",
+                                summary,
+                            )
 
             if mode == "autonomous" and trust == TrustLevel.TRUSTED:
                 return PolicyDecision("auto_approve", "Autonomous trusted shell command", summary)
