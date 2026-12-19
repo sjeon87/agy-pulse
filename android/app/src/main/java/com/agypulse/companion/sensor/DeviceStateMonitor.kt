@@ -132,6 +132,7 @@ class DeviceStateMonitor(
             prev.screenOn != snap.screenOn ||
             prev.ringerMode != snap.ringerMode ||
             prev.notificationListenerConnected != snap.notificationListenerConnected ||
+            prev.accessibilityServiceConnected != snap.accessibilityServiceConnected ||
             prev.actionsEnabled != snap.actionsEnabled ||
             kotlin.math.abs(prev.batteryPct - snap.batteryPct) >= 2
 
@@ -182,6 +183,8 @@ class DeviceStateMonitor(
             deviceLocked = km?.isKeyguardLocked ?: false,
             ringerMode = ringerMode,
             notificationListenerConnected = PulseNotificationListener.isConnected(),
+            accessibilityServiceConnected = PulseAccessibilityService.isConnected(),
+            foregroundPackage = PulseAccessibilityService.activeForegroundPackage().orEmpty(),
             actionsEnabled = settingsRepository.current.allowRemoteActions,
             activeNotificationCount = PulseNotificationListener.activeNotificationCount(),
         )

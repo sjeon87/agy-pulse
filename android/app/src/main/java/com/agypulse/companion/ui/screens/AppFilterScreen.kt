@@ -23,8 +23,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
@@ -156,7 +158,7 @@ fun AppFilterScreen(
                     color = c.textPrimary,
                 )
                 Text(
-                    text = "앱을 탭해 답장·삭제·열기 개별 보안 설정",
+                    text = "앱을 탭해 알림·화면 읽기·화면 조작 개별 보안 설정",
                     style = MaterialTheme.typography.labelMedium,
                     color = c.textMuted,
                 )
@@ -484,6 +486,7 @@ fun AppFilterScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
                     .navigationBarsPadding()
                     .padding(horizontal = 20.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),

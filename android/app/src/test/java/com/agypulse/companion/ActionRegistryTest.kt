@@ -4,7 +4,11 @@ import com.agypulse.companion.action.ActionExecutionContext
 import com.agypulse.companion.action.ActionRegistry
 import com.agypulse.companion.action.ActionResult
 import com.agypulse.companion.action.DeviceStatusProvider
+import com.agypulse.companion.action.MatchedUiNode
 import com.agypulse.companion.action.NotificationController
+import com.agypulse.companion.action.ScreenInteractionController
+import com.agypulse.companion.action.ScreenMetrics
+import com.agypulse.companion.action.TouchPoint
 import com.agypulse.companion.data.ActionPermissionKeys
 import com.agypulse.companion.data.ActionPolicyMode
 import com.agypulse.companion.data.BridgeSettings
@@ -13,6 +17,7 @@ import com.agypulse.companion.protocol.IncomingCommand
 import com.agypulse.companion.protocol.NotificationPayload
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
@@ -86,9 +91,166 @@ class ActionRegistryTest {
         }
     }
 
+    private class FakeScreenController(
+        var connected: Boolean = true,
+        var visiblePackages: List<String> = listOf("com.kakao.talk"),
+        var metrics: ScreenMetrics = ScreenMetrics(1080, 2400, 420, 0),
+    ) : ScreenInteractionController {
+        data class TapCall(val x: Float, val y: Float, val durationMs: Long, val count: Int)
+        data class SwipeCall(val points: List<TouchPoint>, val durationMs: Long, val holdStartMs: Long)
+        data class InputCall(
+            val text: String,
+            val clear: Boolean,
+            val append: Boolean,
+            val submit: Boolean,
+            val viewId: String?,
+            val x: Float?,
+            val y: Float?,
+        )
+
+        val taps = mutableListOf<TapCall>()
+        val swipes = mutableListOf<SwipeCall>()
+        val inputs = mutableListOf<InputCall>()
+        val keys = mutableListOf<String>()
+        val launched = mutableListOf<String>()
+        var lastCaptureFormat: String? = null
+        var lastCaptureMaxDim: Int? = null
+        var lastTreeInteractiveOnly: Boolean? = null
+
+        override fun isAccessibilityConnected(): Boolean = connected
+        override fun activeForegroundPackage(): String? = visiblePackages.firstOrNull()
+        override fun visibleApplicationPackages(): List<String> = if (connected) visiblePackages else emptyList()
+        override fun screenMetrics(): ScreenMetrics = metrics
+
+        override suspend fun captureScreen(
+            format: String,
+            quality: Int,
+            maxDimension: Int,
+            displayId: Int,
+        ): ActionResult {
+            lastCaptureFormat = format
+            lastCaptureMaxDim = maxDimension
+            return ActionResult.Success(
+                buildJsonObject {
+                    put("format", format)
+                    put("screen_width", metrics.width)
+                    put("screen_height", metrics.height)
+                    put("image_base64", "ZmFrZQ==")
+                },
+            )
+        }
+
+        override suspend fun dumpUiTree(
+            interactiveOnly: Boolean,
+            includeInvisible: Boolean,
+            maxDepth: Int,
+            maxNodes: Int,
+            query: String?,
+            allWindows: Boolean,
+        ): ActionResult {
+            lastTreeInteractiveOnly = interactiveOnly
+            return ActionResult.Success(
+                buildJsonObject {
+                    put("foreground_package", activeForegroundPackage().orEmpty())
+                    put("node_count", 2)
+                },
+            )
+        }
+
+        override suspend fun findNode(
+            text: String?,
+            contentDesc: String?,
+            viewId: String?,
+            occurrence: Int,
+        ): MatchedUiNode? {
+            if (text == "보내기" || viewId == "send_btn") {
+                return MatchedUiNode(
+                    className = "Button",
+                    viewId = "com.kakao.talk:id/send_btn",
+                    text = "보내기",
+                    contentDesc = "",
+                    left = 900,
+                    top = 2100,
+                    right = 1040,
+                    bottom = 2200,
+                )
+            }
+            return null
+        }
+
+        override suspend fun tap(x: Float, y: Float, durationMs: Long, count: Int): ActionResult {
+            taps.add(TapCall(x, y, durationMs, count))
+            return ActionResult.Success(
+                buildJsonObject {
+                    put("tapped", true)
+                    put("x", x.toInt())
+                    put("y", y.toInt())
+                    put("duration_ms", durationMs)
+                    put("count", count)
+                },
+            )
+        }
+
+        override suspend fun swipe(
+            points: List<TouchPoint>,
+            durationMs: Long,
+            holdStartMs: Long,
+        ): ActionResult {
+            swipes.add(SwipeCall(points, durationMs, holdStartMs))
+            return ActionResult.Success(
+                buildJsonObject {
+                    put("swiped", true)
+                    put("point_count", points.size)
+                    put("hold_start_ms", holdStartMs)
+                },
+            )
+        }
+
+        override suspend fun inputText(
+            text: String,
+            clear: Boolean,
+            append: Boolean,
+            submit: Boolean,
+            viewId: String?,
+            textMatch: String?,
+            hint: String?,
+            x: Float?,
+            y: Float?,
+        ): ActionResult {
+            inputs.add(InputCall(text, clear, append, submit, viewId, x, y))
+            return ActionResult.Success(
+                buildJsonObject {
+                    put("input_applied", true)
+                    put("length", text.length)
+                    put("submitted", submit)
+                },
+            )
+        }
+
+        override suspend fun performGlobalKey(key: String): ActionResult {
+            keys.add(key)
+            return ActionResult.Success(buildJsonObject { put("key", key); put("performed", true) })
+        }
+
+        override fun resolveLaunchPackage(packageName: String?, appName: String?): String? {
+            if (!packageName.isNullOrBlank()) return packageName.trim()
+            return when (appName?.trim()) {
+                "카카오톡" -> "com.kakao.talk"
+                "토스" -> "viva.republica.toss"
+                else -> null
+            }
+        }
+
+        override suspend fun launchApp(packageName: String): ActionResult {
+            launched.add(packageName)
+            return ActionResult.Success(buildJsonObject { put("launched", true); put("package_name", packageName) })
+        }
+    }
+
     private fun makeContext(
         settings: BridgeSettings,
         listenerConnected: Boolean = true,
+        screen: FakeScreenController = FakeScreenController(),
     ): Pair<ActionExecutionContext, FakeNotifications> {
         val fakeNotifs = FakeNotifications(connected = listenerConnected)
         val ctx = ActionExecutionContext(
@@ -99,10 +261,13 @@ class ActionRegistryTest {
                     isCharging = false,
                     networkType = "wifi",
                     notificationListenerConnected = listenerConnected,
+                    accessibilityServiceConnected = screen.connected,
+                    foregroundPackage = screen.activeForegroundPackage().orEmpty(),
                     actionsEnabled = settings.allowRemoteActions,
                 )
             },
             notifications = fakeNotifs,
+            screen = screen,
         )
         return ctx to fakeNotifs
     }
@@ -252,5 +417,214 @@ class ActionRegistryTest {
             disconnectedCtx,
         )
         assertEquals("PERMISSION_DENIED", (noPerm as ActionResult.Failure).errorCode)
+    }
+
+    @Test
+    fun screenReadAndUiControlRespectGlobalPerAppAndSplitScreenPolicies() = runTest {
+        val registry = ActionRegistry.defaultRegistry()
+
+        // Default OFF blocks both screen.capture, ui.tree, and ui.tap
+        val defaultSettings = BridgeSettings(deviceId = "s25u-test")
+        val screen = FakeScreenController(connected = true, visiblePackages = listOf("com.kakao.talk"))
+        val (defaultCtx, _) = makeContext(defaultSettings, screen = screen)
+
+        assertEquals(
+            "ACTION_DISABLED",
+            (registry.dispatch(IncomingCommand("s1", "screen.capture", buildJsonObject {}, 5000), defaultCtx) as ActionResult.Failure).errorCode,
+        )
+        assertEquals(
+            "ACTION_DISABLED",
+            (registry.dispatch(IncomingCommand("s2", "ui.tree", buildJsonObject {}, 5000), defaultCtx) as ActionResult.Failure).errorCode,
+        )
+        assertEquals(
+            "ACTION_DISABLED",
+            (registry.dispatch(
+                IncomingCommand("s3", "ui.tap", buildJsonObject { put("x", 100); put("y", 200) }, 5000),
+                defaultCtx,
+            ) as ActionResult.Failure).errorCode,
+        )
+
+        // Global screen.read ON + Toss per-app DENY -> KakaoTalk allowed, Toss & split-screen(KakaoTalk+Toss) blocked
+        val splitSettings = BridgeSettings(deviceId = "s25u-test")
+            .withGlobalAction(ActionPermissionKeys.SCREEN_READ, true)
+            .withPerAppAction("viva.republica.toss", ActionPermissionKeys.SCREEN_READ, ActionPolicyMode.DENY)
+
+        val (kakaoCtx, _) = makeContext(splitSettings, screen = FakeScreenController(visiblePackages = listOf("com.kakao.talk")))
+        assertTrue(
+            registry.dispatch(IncomingCommand("s4", "screen.capture", buildJsonObject { put("format", "webp") }, 5000), kakaoCtx) is ActionResult.Success,
+        )
+
+        val (splitCtx, _) = makeContext(
+            splitSettings,
+            screen = FakeScreenController(visiblePackages = listOf("com.kakao.talk", "viva.republica.toss")),
+        )
+        assertEquals(
+            "ACTION_DISABLED",
+            (registry.dispatch(IncomingCommand("s5", "screen.capture", buildJsonObject {}, 5000), splitCtx) as ActionResult.Failure).errorCode,
+        )
+
+        // Global screen.read OFF + KakaoTalk ALLOW + unknown foreground (lock screen) -> fail-closed ACTION_DISABLED
+        val appOnlySettings = BridgeSettings(deviceId = "s25u-test")
+            .withGlobalAction(ActionPermissionKeys.SCREEN_READ, false)
+            .withPerAppAction("com.kakao.talk", ActionPermissionKeys.SCREEN_READ, ActionPolicyMode.ALLOW)
+        val (lockScreenCtx, _) = makeContext(
+            appOnlySettings,
+            screen = FakeScreenController(connected = true, visiblePackages = emptyList()),
+        )
+        assertEquals(
+            "ACTION_DISABLED",
+            (registry.dispatch(IncomingCommand("s6", "screen.capture", buildJsonObject {}, 5000), lockScreenCtx) as ActionResult.Failure).errorCode,
+        )
+
+        // Global screen.read ON + accessibility disconnected -> PERMISSION_DENIED
+        val (noAccCtx, _) = makeContext(
+            splitSettings,
+            screen = FakeScreenController(connected = false),
+        )
+        assertEquals(
+            "PERMISSION_DENIED",
+            (registry.dispatch(IncomingCommand("s7", "screen.capture", buildJsonObject {}, 5000), noAccCtx) as ActionResult.Failure).errorCode,
+        )
+    }
+
+    @Test
+    fun uiTapSwipeInputKeyAndAppLaunchExecuteWithCoordinateMappingAndValidation() = runTest {
+        val registry = ActionRegistry.defaultRegistry()
+        val settings = BridgeSettings(deviceId = "s25u-test")
+            .withGlobalAction(ActionPermissionKeys.SCREEN_READ, true)
+            .withGlobalAction(ActionPermissionKeys.UI_CONTROL, true)
+            .withPerAppAction("viva.republica.toss", ActionPermissionKeys.UI_CONTROL, ActionPolicyMode.DENY)
+
+        val screen = FakeScreenController(
+            connected = true,
+            visiblePackages = listOf("com.kakao.talk"),
+            metrics = ScreenMetrics(1080, 2400, 420, 0),
+        )
+        val (ctx, _) = makeContext(settings, screen = screen)
+
+        // 1. Normalized long-press tap
+        val tapNorm = registry.dispatch(
+            IncomingCommand(
+                "u1",
+                "ui.tap",
+                buildJsonObject {
+                    put("x", 0.5)
+                    put("y", 0.25)
+                    put("normalized", true)
+                    put("long_press", true)
+                },
+                5000,
+            ),
+            ctx,
+        )
+        assertTrue(tapNorm is ActionResult.Success)
+        assertEquals(540f, screen.taps.last().x, 0.5f)
+        assertEquals(600f, screen.taps.last().y, 0.5f)
+        assertEquals(650L, screen.taps.last().durationMs)
+
+        // 2. Reference-image scaled double tap
+        val tapScaled = registry.dispatch(
+            IncomingCommand(
+                "u2",
+                "ui.tap",
+                buildJsonObject {
+                    put("x", 270)
+                    put("y", 600)
+                    put("ref_width", 540)
+                    put("ref_height", 1200)
+                    put("count", 2)
+                },
+                5000,
+            ),
+            ctx,
+        )
+        assertTrue(tapScaled is ActionResult.Success)
+        assertEquals(540f, screen.taps.last().x, 0.5f)
+        assertEquals(1200f, screen.taps.last().y, 0.5f)
+        assertEquals(2, screen.taps.last().count)
+
+        // 3. Selector tap ("보내기")
+        val tapSel = registry.dispatch(
+            IncomingCommand("u3", "ui.tap", buildJsonObject { put("text", "보내기") }, 5000),
+            ctx,
+        )
+        assertTrue(tapSel is ActionResult.Success)
+        assertEquals(970f, screen.taps.last().x, 0.5f)
+        assertEquals(2150f, screen.taps.last().y, 0.5f)
+        assertTrue((tapSel as ActionResult.Success).data.jsonObject.containsKey("matched_node"))
+
+        // 4. Directional swipe shorthand
+        val swipeDir = registry.dispatch(
+            IncomingCommand("u4", "ui.swipe", buildJsonObject { put("direction", "up"); put("distance", 0.5) }, 5000),
+            ctx,
+        )
+        assertTrue(swipeDir is ActionResult.Success)
+        assertEquals(2, screen.swipes.last().points.size)
+        assertTrue(screen.swipes.last().points.first().y > screen.swipes.last().points.last().y)
+
+        // 5. Multi-point drag-and-drop with hold_start_ms
+        val swipeDrag = registry.dispatch(
+            IncomingCommand(
+                "u5",
+                "ui.swipe",
+                buildJsonObject {
+                    put(
+                        "points",
+                        buildJsonArray {
+                            add(buildJsonObject { put("x", 100); put("y", 200) })
+                            add(buildJsonObject { put("x", 400); put("y", 200) })
+                            add(buildJsonObject { put("x", 400); put("y", 800) })
+                        },
+                    )
+                    put("hold_start_ms", 500)
+                    put("duration_ms", 450)
+                },
+                5000,
+            ),
+            ctx,
+        )
+        assertTrue(swipeDrag is ActionResult.Success)
+        assertEquals(3, screen.swipes.last().points.size)
+        assertEquals(500L, screen.swipes.last().holdStartMs)
+
+        // 6. Text input + submit
+        val inputRes = registry.dispatch(
+            IncomingCommand(
+                "u6",
+                "ui.input_text",
+                buildJsonObject {
+                    put("text", "안녕하세요")
+                    put("submit", true)
+                    put("view_id", "msg_input")
+                },
+                5000,
+            ),
+            ctx,
+        )
+        assertTrue(inputRes is ActionResult.Success)
+        assertEquals("안녕하세요", screen.inputs.last().text)
+        assertTrue(screen.inputs.last().submit)
+
+        // 7. Global system key
+        val keyRes = registry.dispatch(
+            IncomingCommand("u7", "device.key", buildJsonObject { put("key", "back") }, 5000),
+            ctx,
+        )
+        assertTrue(keyRes is ActionResult.Success)
+        assertEquals(listOf("back"), screen.keys)
+
+        // 8. App launch (allowed app succeeds, per-app DENY banking app is blocked!)
+        val launchOk = registry.dispatch(
+            IncomingCommand("u8", "app.launch", buildJsonObject { put("app_name", "카카오톡") }, 5000),
+            ctx,
+        )
+        assertTrue(launchOk is ActionResult.Success)
+        assertEquals(listOf("com.kakao.talk"), screen.launched)
+
+        val launchDenied = registry.dispatch(
+            IncomingCommand("u9", "app.launch", buildJsonObject { put("app_name", "토스") }, 5000),
+            ctx,
+        )
+        assertEquals("ACTION_DISABLED", (launchDenied as ActionResult.Failure).errorCode)
     }
 }

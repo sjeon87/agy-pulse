@@ -17,8 +17,17 @@ interface ChatMessageDao {
     @Query("UPDATE chat_messages SET status = :status, server_seq = :seq WHERE local_key = :localKey")
     suspend fun markAcked(localKey: String, status: String, seq: Long)
 
+    @Query("SELECT * FROM chat_messages WHERE approval_id = :approvalId LIMIT 1")
+    suspend fun findByApprovalId(approvalId: String): ChatMessageEntity?
+
     @Query("UPDATE chat_messages SET status = :status, approval_reason = :reason WHERE approval_id = :approvalId")
     suspend fun resolveApproval(approvalId: String, status: String, reason: String)
+
+    @Query(
+        "UPDATE chat_messages SET status = :status, approval_reason = :reason " +
+            "WHERE approval_id = :approvalId AND status = 'approval_pending'",
+    )
+    suspend fun resolveApprovalIfPending(approvalId: String, status: String, reason: String): Int
 
     @Query("SELECT COUNT(*) FROM chat_messages WHERE role = 'approval' AND status = 'approval_pending'")
     fun pendingApprovalCountFlow(): Flow<Int>

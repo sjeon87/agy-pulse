@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 from datetime import datetime
 import hashlib
 import hmac
@@ -286,6 +287,50 @@ def _cmd_telegram_test(cfg: PulseConfig, message: str) -> int:
         store.close()
 
 
+def _materialize_android_screenshot(
+    cfg: PulseConfig,
+    res: dict[str, object],
+    *,
+    out_path: str = "",
+    include_base64: bool = False,
+) -> dict[str, object]:
+    """Decode `data.image_base64` from screen.capture into a local image file to keep stdout compact."""
+    if not res.get("ok"):
+        return res
+    data = res.get("data")
+    if not isinstance(data, dict):
+        return res
+    raw_b64 = data.get("image_base64")
+    if not isinstance(raw_b64, str) or not raw_b64.strip():
+        return res
+
+    try:
+        image_bytes = base64.b64decode(raw_b64, validate=True)
+    except Exception:
+        return res
+
+    fmt = str(data.get("format") or "jpeg").strip().lower()
+    ext = {"jpeg": "jpg", "jpg": "jpg", "png": "png", "webp": "webp"}.get(fmt, "jpg")
+    if out_path.strip():
+        dest = Path(out_path).expanduser().resolve()
+    else:
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        dest = (cfg.resolved_workspace / "inbox" / "screenshots" / f"screen_{ts}_{secrets.token_hex(3)}.{ext}").resolve()
+
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(image_bytes)
+
+    updated_data = dict(data)
+    updated_data["saved_path"] = str(dest)
+    updated_data["saved_bytes"] = len(image_bytes)
+    if not include_base64:
+        updated_data.pop("image_base64", None)
+
+    updated_res = dict(res)
+    updated_res["data"] = updated_data
+    return updated_res
+
+
 def _cmd_android(cfg: PulseConfig, args: argparse.Namespace) -> int:
     sub = args.android_cmd
     if sub == "token-gen":
@@ -378,6 +423,12 @@ def _cmd_android(cfg: PulseConfig, args: argparse.Namespace) -> int:
                 "timeout": timeout,
             },
             timeout=timeout + 5.0,
+        )
+        res = _materialize_android_screenshot(
+            cfg,
+            res,
+            out_path=str(getattr(args, "out", "") or ""),
+            include_base64=bool(getattr(args, "include_base64", False)),
         )
     except AndroidCommandError as exc:
         if as_json:
@@ -526,9 +577,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_and_open.add_argument("--timeout", type=float, default=None)
     p_and_open.add_argument("--json", dest="as_json", action="store_true", help="Output raw JSON")
 
-    p_and_call = and_sub.add_parser("call", help="Invoke any advertised Android action with JSON params (requires approval)")
-    p_and_call.add_argument("action", help="Action name (e.g. device.status, notification.reply, future custom actions)")
+    p_and_call = and_sub.add_parser("call", help="Invoke any advertised Android action with JSON params")
+    p_and_call.add_argument("action", help="Action name (e.g. screen.capture, ui.tree, ui.tap, ui.swipe, ui.input_text, device.key, app.launch)")
     p_and_call.add_argument("--params", default="{}", help="JSON object of action parameters")
+    p_and_call.add_argument("-o", "--out", default="", help="Optional output file path for screen.capture image (defaults to workspace/inbox/screenshots/)")
+    p_and_call.add_argument("--include-base64", action="store_true", help="Include raw image_base64 in stdout JSON after saving")
     p_and_call.add_argument("--device", default="", help="Target device ID or name")
     p_and_call.add_argument("--timeout", type=float, default=None)
     p_and_call.add_argument("--json", dest="as_json", action="store_true", help="Output raw JSON")

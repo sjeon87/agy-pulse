@@ -27,13 +27,27 @@ object ActionPermissionKeys {
     const val REPLY = "notification.reply"
     const val DISMISS = "notification.dismiss"
     const val OPEN = "notification.open"
+    const val SCREEN_READ = "screen.read"
+    const val UI_CONTROL = "ui.control"
 
-    val ALL: List<String> = listOf(REPLY, DISMISS, OPEN)
+    val ALL: List<String> = listOf(REPLY, DISMISS, OPEN, SCREEN_READ, UI_CONTROL)
+
+    fun policyKeyForCapability(capabilityName: String): String? = when (capabilityName) {
+        "device.status", "notifications.list" -> null
+        REPLY -> REPLY
+        DISMISS -> DISMISS
+        OPEN -> OPEN
+        "screen.capture", "ui.tree" -> SCREEN_READ
+        "ui.tap", "ui.swipe", "ui.input_text", "device.key", "app.launch" -> UI_CONTROL
+        else -> capabilityName
+    }
 
     fun displayLabel(action: String): String = when (action) {
         REPLY -> "답장"
         DISMISS -> "삭제"
         OPEN -> "열기"
+        SCREEN_READ -> "화면 읽기"
+        UI_CONTROL -> "화면 조작"
         else -> action
     }
 
@@ -41,6 +55,8 @@ object ActionPermissionKeys {
         REPLY -> "알림 인라인 답장"
         DISMISS -> "알림 닫기 · 삭제"
         OPEN -> "알림 · 앱 열기"
+        SCREEN_READ -> "화면 캡쳐 · UI 트리 조회"
+        UI_CONTROL -> "터치 · 드래그 · 입력 · 앱 실행"
         else -> action
     }
 
@@ -48,6 +64,8 @@ object ActionPermissionKeys {
         REPLY -> "카카오톡·슬랙·문자 등 답장 가능한 알림에 원격으로 답장 전송"
         DISMISS -> "상태바의 일반 알림을 원격으로 닫거나 정리"
         OPEN -> "알림을 탭한 것처럼 해당 앱/화면으로 이동"
+        SCREEN_READ -> "접근성 서비스로 현재 화면 스크린샷 캡쳐 및 UI 계층·좌표 조회"
+        UI_CONTROL -> "접근성 제스처로 화면 탭·롱프레스·드래그·텍스트 입력·시스템 키·앱 실행"
         else -> "원격 행동 실행"
     }
 }
@@ -200,6 +218,8 @@ data class BridgeSettings(
             ActionPermissionKeys.REPLY to false,
             ActionPermissionKeys.DISMISS to false,
             ActionPermissionKeys.OPEN to false,
+            ActionPermissionKeys.SCREEN_READ to false,
+            ActionPermissionKeys.UI_CONTROL to false,
         )
 
         val DEFAULT_BLOCKED_PACKAGES: Set<String> = setOf(
@@ -261,6 +281,8 @@ class SettingsRepository(context: Context) {
                 ActionPermissionKeys.REPLY to legacyAllowAll,
                 ActionPermissionKeys.DISMISS to legacyAllowAll,
                 ActionPermissionKeys.OPEN to legacyAllowAll,
+                ActionPermissionKeys.SCREEN_READ to false,
+                ActionPermissionKeys.UI_CONTROL to false,
             )
         }
 

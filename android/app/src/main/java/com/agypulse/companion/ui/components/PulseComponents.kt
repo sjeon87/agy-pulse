@@ -30,7 +30,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Screenshot
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -221,6 +223,8 @@ fun actionIconFor(actionName: String): ImageVector = when (actionName) {
     ActionPermissionKeys.REPLY -> Icons.AutoMirrored.Filled.Reply
     ActionPermissionKeys.DISMISS -> Icons.Default.DeleteSweep
     ActionPermissionKeys.OPEN -> Icons.AutoMirrored.Filled.OpenInNew
+    ActionPermissionKeys.SCREEN_READ -> Icons.Default.Screenshot
+    ActionPermissionKeys.UI_CONTROL -> Icons.Default.TouchApp
     else -> Icons.Default.Security
 }
 

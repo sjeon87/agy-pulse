@@ -2,8 +2,12 @@
 <resources>
     <string name="app_name">agy-pulse</string>
     <string name="notification_listener_label">agy-pulse 알림 센서</string>
+    <string name="accessibility_service_label">agy-pulse 화면 상호작용 도구</string>
+    <string name="accessibility_service_desc">agy-pulse 에이전트가 승인된 화면 캡쳐, UI 트리 조회, 터치·탭·드래그·텍스트 입력을 원격 실행할 수 있도록 접근성 브리지를 제공합니다. 모든 기능은 앱 내 전역/앱별 보안 스위치로 제어됩니다.</string>
     <string name="bridge_channel_name">agy-pulse 브리지 연결</string>
     <string name="bridge_channel_desc">agy-pulse 데몬과의 상시 WebSocket 연결 상태 알림</string>
-    <string name="chat_channel_name">agy-pulse 채팅 및 승인 알림</string>
-    <string name="chat_channel_desc">에이전트 응답, 프로액티브 알림 및 도구 실행 승인 요청</string>
+    <string name="chat_channel_name">agy-pulse 채팅 및 알림</string>
+    <string name="chat_channel_desc">에이전트 응답 및 프로액티브 브리핑 알림</string>
+    <string name="approval_channel_name">agy-pulse 도구 실행 승인</string>
+    <string name="approval_channel_desc">도구 실행 승인 요청 및 알림 퀵액션(승인/거절)</string>
 </resources>

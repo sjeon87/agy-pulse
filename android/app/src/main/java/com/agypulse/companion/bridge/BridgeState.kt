@@ -21,5 +21,6 @@ data class BridgeRuntimeState(
     val lastConnectedAtMs: Long = 0L,
     val reconnectAttempt: Int = 0,
     val listenerConnected: Boolean = false,
+    val accessibilityConnected: Boolean = false,
     val typing: TypingIndicatorState = TypingIndicatorState(),
 )

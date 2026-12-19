@@ -74,6 +74,8 @@ data class DeviceContextSnapshot(
     @SerialName("device_locked") val deviceLocked: Boolean = false,
     @SerialName("ringer_mode") val ringerMode: String = "unknown",
     @SerialName("notification_listener_connected") val notificationListenerConnected: Boolean = false,
+    @SerialName("accessibility_service_connected") val accessibilityServiceConnected: Boolean = false,
+    @SerialName("foreground_package") val foregroundPackage: String = "",
     @SerialName("actions_enabled") val actionsEnabled: Boolean = false,
     @SerialName("active_notification_count") val activeNotificationCount: Int = 0,
 )

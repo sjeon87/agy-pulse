@@ -57,7 +57,7 @@
   "android_version": "15",
   "sdk_int": 35,
   "app_version": "0.1.0",
-  "sensors": ["notification", "device_state"],
+  "sensors": ["notification", "device_state", "chat", "accessibility"],
   "capabilities": [
     {
       "name": "device.status",
@@ -97,6 +97,95 @@
       "description": "Open a notification's contentIntent",
       "params_schema": {
         "key": "string"
+      }
+    },
+    {
+      "name": "screen.capture",
+      "kind": "read",
+      "description": "Capture the current Android screen via AccessibilityService (Android 11+)",
+      "params_schema": {
+        "format": "string? (jpeg|webp|png, default jpeg)",
+        "quality": "int? (10..100, default 80)",
+        "max_dimension": "int? (240..4096 or 0, default 1280)",
+        "display_id": "int? (default 0)"
+      }
+    },
+    {
+      "name": "ui.tree",
+      "kind": "read",
+      "description": "Inspect the active window accessibility hierarchy (text, view_id, bounds, center; masks passwords)",
+      "params_schema": {
+        "interactive_only": "boolean?",
+        "include_invisible": "boolean?",
+        "max_depth": "int?",
+        "max_nodes": "int?",
+        "query": "string?",
+        "all_windows": "boolean?"
+      }
+    },
+    {
+      "name": "ui.tap",
+      "kind": "action",
+      "description": "Tap, double-tap, or long-press at screen coordinates or matching UI element",
+      "params_schema": {
+        "x": "number?",
+        "y": "number?",
+        "normalized": "boolean?",
+        "ref_width": "int?",
+        "ref_height": "int?",
+        "text": "string?",
+        "content_desc": "string?",
+        "view_id": "string?",
+        "long_press": "boolean?",
+        "duration_ms": "int?",
+        "count": "int?"
+      }
+    },
+    {
+      "name": "ui.swipe",
+      "kind": "action",
+      "description": "Swipe, scroll, drag-and-drop (hold_start_ms), or trace multi-point touch path",
+      "params_schema": {
+        "start_x": "number?",
+        "start_y": "number?",
+        "end_x": "number?",
+        "end_y": "number?",
+        "points": "array<{x,y}>?",
+        "direction": "string? (up|down|left|right)",
+        "distance": "number?",
+        "duration_ms": "int?",
+        "hold_start_ms": "int?"
+      }
+    },
+    {
+      "name": "ui.input_text",
+      "kind": "action",
+      "description": "Set or append text into the focused or matching editable input field",
+      "params_schema": {
+        "text": "string",
+        "clear": "boolean?",
+        "append": "boolean?",
+        "submit": "boolean?",
+        "view_id": "string?",
+        "x": "number?",
+        "y": "number?"
+      }
+    },
+    {
+      "name": "device.key",
+      "kind": "action",
+      "description": "Perform a global Android navigation/system key action",
+      "params_schema": {
+        "key": "string (back|home|recents|notifications|quick_settings|power_dialog|lock_screen|dismiss_notification_shade)"
+      }
+    },
+    {
+      "name": "app.launch",
+      "kind": "action",
+      "description": "Launch an installed Android app by package_name or app_name",
+      "params_schema": {
+        "package_name": "string?",
+        "app_name": "string?"
       }
     }
   ]
@@ -190,6 +279,8 @@ LLM 트리아지나 메인 파이프를 깨우지 않고 데몬의 최신 기기
     "device_locked": false,
     "ringer_mode": "vibrate",
     "notification_listener_connected": true,
+    "accessibility_service_connected": true,
+    "foreground_package": "com.kakao.talk",
     "actions_enabled": true,
     "active_notification_count": 6
   }
@@ -229,11 +320,14 @@ LLM 트리아지나 메인 파이프를 깨우지 않고 데몬의 최신 기기
 
 표준 `error_code`:
 - `UNKNOWN_ACTION`: 등록되지 않은 행동 이름
-- `ACTION_DISABLED`: 앱 설정에서 원격 행동(쓰기 액션)이 비활성화됨
-- `PERMISSION_DENIED`: 알림 접근 권한 등 안드로이드 시스템 권한 미부여
-- `NOT_FOUND`: 대상 알림 키 또는 리소스가 현재 활성 상태가 아님
-- `INVALID_PARAMS`: 필수 파라미터 누락 또는 형식 오류
-- `EXECUTION_FAILED`: 실행 중 안드로이드 API 예외 발생
+- `ACTION_DISABLED`: 앱 설정의 전역/앱별 보안 정책에서 해당 행동(`notification.*`, `screen.read`, `ui.control`)이 비활성화됨
+- `PERMISSION_DENIED`: 알림 접근 권한 또는 접근성 서비스 미활성화
+- `NOT_FOUND`: 대상 알림 키, UI 요소, 또는 실행 가능한 앱을 찾을 수 없음
+- `INVALID_PARAMS`: 필수 파라미터 누락 또는 좌표/형식 오류
+- `RATE_LIMITED`: Android `takeScreenshot` 호출 간격 제한(~1초) 초과
+- `SECURE_WINDOW`: 현재 포그라운드 앱 창에 `FLAG_SECURE`가 설정되어 캡쳐 불가
+- `UNSUPPORTED`: 현재 기기 Android SDK 버전에서 미지원 기능
+- `EXECUTION_FAILED`: 실행 중 안드로이드 API 예외 또는 제스처 취소 발생
 
 ---
 
@@ -242,10 +336,14 @@ LLM 트리아지나 메인 파이프를 깨우지 않고 데몬의 최신 기기
 1. **전송 인증**: `PULSE_ANDROID_TOKEN` Bearer 토큰 필수 (`require_auth = true` 기본값, 토큰 미설정 시 fail-closed).
 2. **프롬프트 인젝션 격리**: 알림 이벤트는 기본적으로 `trust = "untrusted"`로 라우팅되어 트리아지 파이프(도구 완전 차단)를 먼저 거칩니다.
 3. **데몬 측 `PreToolUse` 정책 게이트**:
-   - 읽기 전용 조회(`agy-pulse android devices|status|notifications|capabilities`): 자동 허용
-   - 쓰기/행동 명령(`agy-pulse android reply|dismiss|open|call`): 하이브리드 정책에 따라 **텔레그램/앱 인라인 승인(`✅ 승인` / `❌ 거절`)** 필수, `/stop` 킬 스위치 활성 시 즉시 차단
+   - 패시브 조회(`agy-pulse android devices|status|notifications|capabilities`): 항상 자동 허용
+   - 화면 캡쳐·UI 트리 조회(`agy-pulse android call screen.capture`, `agy-pulse android call ui.tree`): 신뢰 턴(`hybrid`/`autonomous`, `allow_trusted_android_reads = true`)에서는 자동 허용(`--out`은 워크스페이스 내부 경로만 자동 허용), 비신뢰 알림·이메일·웹훅 턴에서는 **승인 필수**
+   - 쓰기/조작 명령(`reply`, `dismiss`, `open`, `ui.tap`, `ui.swipe`, `ui.input_text`, `device.key`, `app.launch` 등): 하이브리드 정책에 따라 **텔레그램/앱 인라인 승인(`✅ 승인` / `❌ 거절`)** 필수, `/stop` 킬 스위치 활성 시 즉시 차단
    - 선택적 자동 허용: `[policy]`에서 `allow_android_actions = ["dismiss"]`(신뢰 턴) 또는 `allow_untrusted_android_actions = ["dismiss"]`(비신뢰 알림 턴 포함)를 지정하면, 따옴표 안전 셸 파서로 알림 키의 `|` 문자를 안전하게 검증한 뒤 승인 카드 없이 실행할 수 있습니다. (폰 측 전역/앱별 보안 스위치가 2차 방어선으로 계속 작동합니다.)
-4. **기기 측 안전 스위치**: 안드로이드 앱 설정의 **"원격 행동 허용"** 토글이 꺼져 있으면 읽기 전용 명령(`device.status`, `notifications.list`)만 허용하고 모든 `action` 종류 명령은 `ACTION_DISABLED`로 거절합니다.
+4. **기기 측 안전 스위치 (전역 + 앱별 예외 + 분할화면 차단)**:
+   - 알림 행동(`notification.reply`, `notification.dismiss`, `notification.open`)과 접근성 기반 **화면 읽기(`screen.read`: `screen.capture`, `ui.tree`)**, **화면 조작(`ui.control`: `ui.tap`, `ui.swipe`, `ui.input_text`, `device.key`, `app.launch`)** 5종을 기본 OFF 상태로 독립 제어합니다.
+   - 앱 권한 탭에서 금융/비밀번호 앱에 개별 **차단(`DENY`)**을 걸면, 해당 앱이 포그라운드 또는 분할화면에 떠 있는 동안 화면 캡쳐·UI 트리·제스처 실행이 기기 측에서 즉시 `ACTION_DISABLED`로 차단됩니다.
+   - `ui.tree`는 `isPassword = true` 입력 필드의 텍스트를 자동으로 `••••`로 마스킹합니다.
 
 ---
 

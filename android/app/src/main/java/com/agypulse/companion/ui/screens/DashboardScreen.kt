@@ -76,6 +76,7 @@ import com.agypulse.companion.data.ActionPermissionKeys
 import com.agypulse.companion.data.BridgeSettings
 import com.agypulse.companion.protocol.CapabilitySpec
 import com.agypulse.companion.protocol.DeviceContextSnapshot
+import com.agypulse.companion.sensor.PulseAccessibilityService
 import com.agypulse.companion.ui.components.GlobalActionToggleRow
 import com.agypulse.companion.ui.components.LiveStatusDot
 import com.agypulse.companion.ui.components.PulseBadge
@@ -106,6 +107,7 @@ fun DashboardScreen(
     var notifAccessGranted by remember { mutableStateOf(isNotificationListenerEnabled(context)) }
     var postNotifGranted by remember { mutableStateOf(isPostNotificationsGranted(context)) }
     var batteryOptIgnored by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
+    var accessibilityGranted by remember { mutableStateOf(PulseAccessibilityService.isEnabledInSettings(context)) }
     var expandPermissions by remember { mutableStateOf(false) }
 
     val postNotifLauncher = rememberLauncherForActivityResult(
@@ -120,6 +122,7 @@ fun DashboardScreen(
                 notifAccessGranted = isNotificationListenerEnabled(context)
                 postNotifGranted = isPostNotificationsGranted(context)
                 batteryOptIgnored = isIgnoringBatteryOptimizations(context)
+                accessibilityGranted = PulseAccessibilityService.isEnabledInSettings(context)
                 onRefreshContext()
             }
         }
@@ -127,7 +130,14 @@ fun DashboardScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    val allPermsReady = notifAccessGranted && postNotifGranted && batteryOptIgnored
+    val accessibilityEnabled = bridgeState.accessibilityConnected || accessibilityGranted
+    val accessibilityRequested =
+        settings.isGlobalActionAllowed(ActionPermissionKeys.SCREEN_READ) ||
+            settings.hasAnyPerAppAllow(ActionPermissionKeys.SCREEN_READ) ||
+            settings.isGlobalActionAllowed(ActionPermissionKeys.UI_CONTROL) ||
+            settings.hasAnyPerAppAllow(ActionPermissionKeys.UI_CONTROL)
+    val allPermsReady = notifAccessGranted && postNotifGranted && batteryOptIgnored &&
+        (!accessibilityRequested || accessibilityEnabled)
     val overrideCount = settings.customOverrideAppCount()
 
     LazyColumn(
@@ -156,12 +166,22 @@ fun DashboardScreen(
                         color = c.textMuted,
                     )
                 }
-                PulseBadge(
-                    text = if (bridgeState.listenerConnected) "알림 센서 활성" else "리스너 대기",
-                    textColor = if (bridgeState.listenerConnected) c.emerald else c.amber,
-                    bgColor = if (bridgeState.listenerConnected) c.emeraldSoft else c.amberSoft,
-                    borderColor = if (bridgeState.listenerConnected) c.emeraldBorder else c.amberBorder,
-                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (accessibilityEnabled) {
+                        PulseBadge(
+                            text = "접근성 활성",
+                            textColor = c.accent,
+                            bgColor = c.accentSoft,
+                            borderColor = c.accentBorder,
+                        )
+                    }
+                    PulseBadge(
+                        text = if (bridgeState.listenerConnected) "알림 센서 활성" else "리스너 대기",
+                        textColor = if (bridgeState.listenerConnected) c.emerald else c.amber,
+                        bgColor = if (bridgeState.listenerConnected) c.emeraldSoft else c.amberSoft,
+                        borderColor = if (bridgeState.listenerConnected) c.emeraldBorder else c.amberBorder,
+                    )
+                }
             }
         }
 
@@ -322,9 +342,13 @@ fun DashboardScreen(
                             )
                             Text(
                                 text = if (allPermsReady) {
-                                    "알림 접근 · 포그라운드 알림 · 배터리 최적화 제외"
+                                    if (accessibilityEnabled) {
+                                        "알림 접근 · 접근성 · 포그라운드 알림 · 배터리 최적화 제외"
+                                    } else {
+                                        "기본 권한 완료 · 탭해 접근성(화면 캡쳐/조작) 설정 가능"
+                                    }
                                 } else {
-                                    "상시 알림 전달과 백그라운드 유지에 필요합니다"
+                                    "상시 알림 전달과 활성화된 원격 도구에 필요합니다"
                                 },
                                 style = MaterialTheme.typography.labelMedium,
                                 color = c.textSecondary,
@@ -376,6 +400,18 @@ fun DashboardScreen(
                                 }
                             },
                         )
+                        PermissionCheckItem(
+                            title = "접근성 서비스 (화면 캡쳐 · 터치 조작)",
+                            subtitle = if (accessibilityEnabled) {
+                                "활성화됨 · 화면 캡쳐/UI 트리/제스처 사용 가능"
+                            } else {
+                                "화면 캡쳐·터치·드래그에 필요 (Android 13+ 사이드로드 앱은 앱 정보→제한된 설정 허용 후 활성화)"
+                            },
+                            granted = accessibilityEnabled,
+                            onFix = {
+                                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                            },
+                        )
                     }
                 }
             }
@@ -385,7 +421,7 @@ fun DashboardScreen(
         item {
             PulseSectionHeader(
                 title = "전역 행동 · 도구 지시 보안",
-                subtitle = "읽기 도구(상태·알림 조회)는 항상 허용 · 쓰기 행동은 아래 개별 스위치 + 텔레그램 승인 이중 제어",
+                subtitle = "상태·알림 조회는 항상 허용 · 화면 읽기/조작과 알림 행동은 아래 개별 스위치 + 앱별 예외로 이중 제어",
             )
             Spacer(Modifier.height(8.dp))
             PulseCard(contentPadding = 16.dp) {
@@ -457,11 +493,16 @@ fun DashboardScreen(
             PulseCard(contentPadding = 14.dp) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     capabilities.forEach { cap ->
-                        val isRead = cap.kind == "read"
-                        val globalOn = isRead || settings.isGlobalActionAllowed(cap.name)
-                        val hasAppAllow = !isRead && settings.hasAnyPerAppAllow(cap.name)
+                        val permKey = ActionPermissionKeys.policyKeyForCapability(cap.name)
+                        val ungated = permKey == null
+                        val globalOn = ungated || settings.isGlobalActionAllowed(permKey!!)
+                        val hasAppAllow = !ungated && settings.hasAnyPerAppAllow(permKey!!)
+                        val needsAccessibility = permKey == ActionPermissionKeys.SCREEN_READ ||
+                            (permKey == ActionPermissionKeys.UI_CONTROL && cap.name != "app.launch")
                         val (badgeText, fg, bg) = when {
-                            isRead -> Triple("읽기 · 활성", c.accent, c.accentSoft)
+                            ungated -> Triple("읽기 · 활성", c.accent, c.accentSoft)
+                            needsAccessibility && (globalOn || hasAppAllow) && !accessibilityEnabled ->
+                                Triple("접근성 필요", c.amber, c.amberSoft)
                             globalOn -> Triple("전역 허용", c.emerald, c.emeraldSoft)
                             hasAppAllow -> Triple("앱별 허용", c.amber, c.amberSoft)
                             else -> Triple("차단됨", c.textMuted, c.surfaceElevated)

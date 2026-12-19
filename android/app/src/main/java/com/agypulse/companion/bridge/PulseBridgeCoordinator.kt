@@ -29,11 +29,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
@@ -47,6 +49,13 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
+enum class ApprovalSendOutcome {
+    SENT,
+    ALREADY_RESOLVED,
+    ALREADY_IN_FLIGHT,
+    OFFLINE,
+}
+
 class PulseBridgeCoordinator(
     private val settingsRepository: SettingsRepository,
     private val queuedEventDao: QueuedEventDao,
@@ -55,7 +64,9 @@ class PulseBridgeCoordinator(
     private val chatOutboxDao: ChatOutboxDao,
     val actionRegistry: ActionRegistry,
     private val actionContextProvider: () -> ActionExecutionContext,
-    private val onBackgroundNotification: (title: String, body: String, isApproval: Boolean) -> Unit = { _, _, _ -> },
+    private val onChatNotification: (title: String, body: String) -> Unit = { _, _ -> },
+    private val onApprovalNotification: (IncomingServerFrame.ApprovalRequestFrame) -> Unit = { _ -> },
+    private val onCancelApprovalNotification: (approvalId: String) -> Unit = { _ -> },
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val flushMutex = Mutex()
@@ -64,6 +75,7 @@ class PulseBridgeCoordinator(
     private val appInForeground = AtomicBoolean(false)
     private val inFlightEventIds = ConcurrentHashMap.newKeySet<String>()
     private val inFlightChatIds = ConcurrentHashMap.newKeySet<String>()
+    private val inFlightApprovalIds = ConcurrentHashMap.newKeySet<String>()
 
     private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
@@ -91,6 +103,10 @@ class PulseBridgeCoordinator(
 
     fun updateListenerState(connected: Boolean) {
         _state.update { it.copy(listenerConnected = connected) }
+    }
+
+    fun updateAccessibilityState(connected: Boolean) {
+        _state.update { it.copy(accessibilityConnected = connected) }
     }
 
     fun start() {
@@ -223,17 +239,24 @@ class PulseBridgeCoordinator(
         }
     }
 
+    fun launchAsyncTask(onFinally: () -> Unit = {}, block: suspend () -> Unit) {
+        scope.launch {
+            try {
+                block()
+            } finally {
+                onFinally()
+            }
+        }
+    }
+
     fun sendApprovalDecision(approvalId: String, approved: Boolean) {
         scope.launch {
-            val ws = activeSocket
-            if (ws != null && handshakeComplete) {
-                ws.send(ProtocolCodec.encodeApprovalDecision(approvalId, approved))
-                chatMessageDao.resolveApproval(
-                    approvalId = approvalId,
-                    status = if (approved) "approved" else "rejected",
-                    reason = if (approved) "승인 요청 전송됨…" else "거절 요청 전송됨…",
-                )
-            } else {
+            val outcome = submitApprovalDecision(
+                approvalId = approvalId,
+                approved = approved,
+                waitForReconnectMs = 0L,
+            )
+            if (outcome == ApprovalSendOutcome.OFFLINE) {
                 chatMessageDao.insertIgnore(
                     ChatMessageEntity(
                         localKey = "sys_appr_offline_${System.currentTimeMillis()}",
@@ -245,6 +268,82 @@ class PulseBridgeCoordinator(
                     ),
                 )
             }
+        }
+    }
+
+    suspend fun submitApprovalDecision(
+        approvalId: String,
+        approved: Boolean,
+        waitForReconnectMs: Long = 0L,
+        onWaitingForReconnect: (() -> Unit)? = null,
+    ): ApprovalSendOutcome {
+        val cleanId = approvalId.trim()
+        if (cleanId.isEmpty()) return ApprovalSendOutcome.ALREADY_RESOLVED
+        if (!inFlightApprovalIds.add(cleanId)) {
+            return ApprovalSendOutcome.ALREADY_IN_FLIGHT
+        }
+        try {
+            val existing = chatMessageDao.findByApprovalId(cleanId)
+            if (existing != null && existing.status != "approval_pending") {
+                onCancelApprovalNotification(cleanId)
+                return ApprovalSendOutcome.ALREADY_RESOLVED
+            }
+
+            if (trySendApprovalNow(cleanId, approved)) {
+                markOptimisticApprovalSent(cleanId, approved)
+                return ApprovalSendOutcome.SENT
+            }
+
+            if (waitForReconnectMs > 0L) {
+                onWaitingForReconnect?.invoke()
+                ensureConnectingForQuickAction()
+                withTimeoutOrNull(waitForReconnectMs) {
+                    state.first { it.status == ConnectionStatus.CONNECTED }
+                }
+
+                val afterWait = chatMessageDao.findByApprovalId(cleanId)
+                if (afterWait != null && afterWait.status != "approval_pending") {
+                    onCancelApprovalNotification(cleanId)
+                    return ApprovalSendOutcome.ALREADY_RESOLVED
+                }
+
+                if (trySendApprovalNow(cleanId, approved)) {
+                    markOptimisticApprovalSent(cleanId, approved)
+                    return ApprovalSendOutcome.SENT
+                }
+            }
+
+            return ApprovalSendOutcome.OFFLINE
+        } finally {
+            inFlightApprovalIds.remove(cleanId)
+        }
+    }
+
+    private fun trySendApprovalNow(approvalId: String, approved: Boolean): Boolean {
+        val ws = activeSocket ?: return false
+        if (!handshakeComplete) return false
+        return ws.send(ProtocolCodec.encodeApprovalDecision(approvalId, approved))
+    }
+
+    private suspend fun markOptimisticApprovalSent(approvalId: String, approved: Boolean) {
+        chatMessageDao.resolveApprovalIfPending(
+            approvalId = approvalId,
+            status = if (approved) "approved" else "rejected",
+            reason = if (approved) "승인 요청 전송됨…" else "거절 요청 전송됨…",
+        )
+        onCancelApprovalNotification(approvalId)
+    }
+
+    private fun ensureConnectingForQuickAction() {
+        val currentStatus = state.value.status
+        if (!running.get()) {
+            if (settingsRepository.current.bridgeEnabled) {
+                start()
+            }
+            return
+        }
+        if (currentStatus == ConnectionStatus.RECONNECTING || currentStatus == ConnectionStatus.ERROR) {
+            reconnectNow()
         }
     }
 
@@ -371,7 +470,7 @@ class PulseBridgeCoordinator(
             androidVersion = Build.VERSION.RELEASE ?: "",
             sdkInt = Build.VERSION.SDK_INT,
             appVersion = BuildConfig.VERSION_NAME,
-            sensors = listOf("notification", "device_state", "chat"),
+            sensors = listOf("notification", "device_state", "chat", "accessibility"),
             capabilities = actionRegistry.capabilities(),
             receiveProactive = cfg.receiveProactiveAlerts,
         )
@@ -473,7 +572,7 @@ class PulseBridgeCoordinator(
                             frame.isProactive -> "agy-pulse 알림 (${frame.source})"
                             else -> "agy-pulse 응답"
                         }
-                        onBackgroundNotification(notifTitle, frame.text.take(240), false)
+                        onChatNotification(notifTitle, frame.text.take(240))
                     }
                 }
             }
@@ -506,11 +605,7 @@ class PulseBridgeCoordinator(
                         ),
                     )
                     if (inserted != -1L && !appInForeground.get()) {
-                        onBackgroundNotification(
-                            "🔐 도구 실행 승인 필요 (${frame.toolName})",
-                            frame.summary.take(200),
-                            true,
-                        )
+                        onApprovalNotification(frame)
                     }
                 }
             }
@@ -522,6 +617,7 @@ class PulseBridgeCoordinator(
                         status = if (frame.approved) "approved" else "rejected",
                         reason = frame.reason,
                     )
+                    onCancelApprovalNotification(frame.approvalId)
                 }
             }
 
@@ -557,8 +653,15 @@ class PulseBridgeCoordinator(
             }
             webSocket.send(encoded)
 
+            val safeParams = if (command.action == "ui.input_text" && "text" in command.params) {
+                JsonObject(command.params.mapValues { (k, v) ->
+                    if (k == "text") kotlinx.serialization.json.JsonPrimitive("••••") else v
+                })
+            } else {
+                command.params
+            }
             val (status, detail) = when (result) {
-                is ActionResult.Success -> "ok" to "params=${command.params.toString().take(120)}"
+                is ActionResult.Success -> "ok" to "params=${safeParams.toString().take(120)}"
                 is ActionResult.Failure -> "error" to "${result.errorCode}: ${result.message}"
             }
             activityLogDao.insert(

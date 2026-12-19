@@ -812,3 +812,182 @@ def test_android_chat_attachments_sync_proactive_and_approval_roundtrip(tmp_path
             daemon.store.close()
 
     asyncio.run(_run())
+
+
+def test_policy_screen_reads_auto_approved_trusted_only_and_ui_controls_gated(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    ws = home / "workspace"
+    (ws / "memory").mkdir(parents=True)
+
+    trusted = ActiveTurnContext(
+        lane="main",
+        turn_id="t1",
+        source="telegram",
+        kind="telegram.message",
+        trust=TrustLevel.TRUSTED,
+        summary="user",
+    )
+    untrusted = ActiveTurnContext(
+        lane="main",
+        turn_id="t2",
+        source="android",
+        kind="android.notification.posted",
+        trust=TrustLevel.UNTRUSTED,
+        summary="notif",
+    )
+
+    eng = PolicyEngine(PolicyConfig(mode="hybrid"), home_dir=home, workspace_dir=ws)
+
+    # 1. screen.capture & ui.tree auto-approved on TRUSTED turns, gated (ask) on UNTRUSTED turns
+    for read_cmd in (
+        'agy-pulse android call screen.capture --params \'{"format":"jpeg","max_dimension":1280}\'',
+        'uv run agy-pulse android call ui.tree --params \'{"interactive_only":true}\'',
+        'agy-pulse android call screen.capture --out inbox/screenshots/test.jpg',
+    ):
+        assert (
+            eng.evaluate(lane="main", tool_name="run_command", tool_args={"CommandLine": read_cmd}, turn=trusted, kill_switch=False).action
+            == "auto_approve"
+        ), read_cmd
+        assert (
+            eng.evaluate(lane="main", tool_name="run_command", tool_args={"CommandLine": read_cmd}, turn=untrusted, kill_switch=False).action
+            == "ask"
+        ), read_cmd
+
+    # 2. --out outside workspace asks for approval; sensitive --out is denied
+    assert (
+        eng.evaluate(
+            lane="main",
+            tool_name="run_command",
+            tool_args={"CommandLine": "agy-pulse android call screen.capture --out /tmp/outside.jpg"},
+            turn=trusted,
+            kill_switch=False,
+        ).action
+        == "ask"
+    )
+    assert (
+        eng.evaluate(
+            lane="main",
+            tool_name="run_command",
+            tool_args={"CommandLine": f"agy-pulse android call screen.capture --out {home / '.env'}"},
+            turn=trusted,
+            kill_switch=False,
+        ).action
+        == "deny"
+    )
+
+    # 3. Touch / swipe / input / key / app.launch require approval on BOTH trusted & untrusted turns
+    for ctrl_cmd in (
+        'agy-pulse android call ui.tap --params \'{"x":540,"y":1200}\'',
+        'agy-pulse android call ui.swipe --params \'{"direction":"up"}\'',
+        'agy-pulse android call ui.input_text --params \'{"text":"hello"}\'',
+        'agy-pulse android call device.key --params \'{"key":"back"}\'',
+        'agy-pulse android call app.launch --params \'{"package_name":"com.kakao.talk"}\'',
+    ):
+        assert (
+            eng.evaluate(lane="main", tool_name="run_command", tool_args={"CommandLine": ctrl_cmd}, turn=trusted, kill_switch=False).action
+            == "ask"
+        ), ctrl_cmd
+        assert (
+            eng.evaluate(lane="main", tool_name="run_command", tool_args={"CommandLine": ctrl_cmd}, turn=untrusted, kill_switch=False).action
+            == "ask"
+        ), ctrl_cmd
+
+    # 4. Strict mode & kill switch & allow_trusted_android_reads=False still guard screen reads
+    assert (
+        eng.evaluate(
+            lane="main",
+            tool_name="run_command",
+            tool_args={"CommandLine": "agy-pulse android call screen.capture"},
+            turn=trusted,
+            kill_switch=True,
+        ).action
+        == "deny"
+    )
+    eng_strict = PolicyEngine(PolicyConfig(mode="strict"), home_dir=home, workspace_dir=ws)
+    assert (
+        eng_strict.evaluate(
+            lane="main",
+            tool_name="run_command",
+            tool_args={"CommandLine": "agy-pulse android call screen.capture"},
+            turn=trusted,
+            kill_switch=False,
+        ).action
+        == "ask"
+    )
+    eng_disabled = PolicyEngine(
+        PolicyConfig(mode="hybrid", allow_trusted_android_reads=False),
+        home_dir=home,
+        workspace_dir=ws,
+    )
+    assert (
+        eng_disabled.evaluate(
+            lane="main",
+            tool_name="run_command",
+            tool_args={"CommandLine": "agy-pulse android call screen.capture"},
+            turn=trusted,
+            kill_switch=False,
+        ).action
+        == "ask"
+    )
+
+
+def test_cli_android_call_screen_capture_saves_file_and_strips_base64(tmp_path: Path, monkeypatch, capsys) -> None:
+    import base64
+    from agy_pulse import cli as cli_mod
+
+    home = tmp_path / "pulse"
+    home.mkdir()
+    fake_jpg = b"\xff\xd8\xff\xe0FAKE_JPEG_DATA\xff\xd9"
+    b64_payload = base64.b64encode(fake_jpg).decode("ascii")
+
+    def fake_ipc(_socket_path, req, *, timeout=30.0):
+        assert req["op"] == "command"
+        assert req["action"] == "screen.capture"
+        return {
+            "ok": True,
+            "device_id": "s25u-1",
+            "device_name": "Galaxy S25",
+            "action": "screen.capture",
+            "data": {
+                "format": "jpeg",
+                "mime_type": "image/jpeg",
+                "screen_width": 1080,
+                "screen_height": 2400,
+                "image_width": 576,
+                "image_height": 1280,
+                "image_base64": b64_payload,
+            },
+        }
+
+    monkeypatch.setattr(cli_mod, "call_android_ipc", fake_ipc)
+
+    # 1. Default call saves under workspace/inbox/screenshots/ and strips image_base64 from stdout
+    rc = cli_main(["--home", str(home), "android", "call", "screen.capture"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert "image_base64" not in out
+    saved_path = Path(out["saved_path"])
+    assert saved_path.is_file()
+    assert saved_path.read_bytes() == fake_jpg
+    assert out["saved_bytes"] == len(fake_jpg)
+    assert str(home / "workspace" / "inbox" / "screenshots") in str(saved_path)
+
+    # 2. Explicit --out and --include-base64
+    explicit = home / "workspace" / "custom.jpg"
+    rc2 = cli_main(
+        [
+            "--home",
+            str(home),
+            "android",
+            "call",
+            "screen.capture",
+            "--out",
+            str(explicit),
+            "--include-base64",
+        ]
+    )
+    assert rc2 == 0
+    out2 = json.loads(capsys.readouterr().out)
+    assert Path(out2["saved_path"]) == explicit.resolve()
+    assert explicit.read_bytes() == fake_jpg
+    assert out2["image_base64"] == b64_payload

@@ -215,10 +215,31 @@ _ANDROID_SUBCMD_TO_CANON: dict[str, str] = {
     "open": "notification.open",
 }
 
+_TRUSTED_READ_ANDROID_ACTIONS: frozenset[str] = frozenset(
+    {
+        "screen.capture",
+        "ui.tree",
+    }
+)
+
 
 def _normalize_android_action_name(name: str) -> str:
     low = name.strip().lower()
     return _ANDROID_SUBCMD_TO_CANON.get(low, low)
+
+
+def _extract_cli_out_path(argv: list[str]) -> str | None:
+    """Extract `--out <path>` / `-o <path>` from parsed CLI argv, if present."""
+    for idx, tok in enumerate(argv):
+        if tok in ("--out", "-o"):
+            if idx + 1 < len(argv):
+                return argv[idx + 1]
+            return ""
+        if tok.startswith("--out="):
+            return tok[6:]
+        if tok.startswith("-o="):
+            return tok[3:]
+    return None
 
 
 def _extract_android_action(argv: list[str]) -> str | None:
@@ -254,6 +275,8 @@ class PolicyEngine:
         self._allow_android_trusted = self._allow_android_untrusted | {
             _normalize_android_action_name(a) for a in cfg.allow_android_actions if str(a).strip()
         }
+        if cfg.allow_trusted_android_reads:
+            self._allow_android_trusted |= _TRUSTED_READ_ANDROID_ACTIONS
 
     def evaluate(
         self,
@@ -341,12 +364,31 @@ class PolicyEngine:
                     return PolicyDecision("auto_approve", "Allowlisted trusted daemon command", summary)
 
             # Quote-aware safe single-command check for configured Android actions
-            # (Android notification keys legitimately contain `|`, e.g. --key "0|com.pkg|1|null|100").
+            # (Android notification keys legitimately contain `|`, e.g. --key "0|com.pkg|1|null|100",
+            # and `android call ... --params '{...}'` passes JSON safely inside quotes).
             if mode in ("hybrid", "autonomous") and self._allow_android_trusted:
                 safe_argv = parse_safe_single_command(cmd)
                 if safe_argv is not None:
                     android_action = _extract_android_action(safe_argv)
                     if android_action:
+                        out_path = _extract_cli_out_path(safe_argv)
+                        if out_path is not None:
+                            if not out_path.strip():
+                                return PolicyDecision("ask", "Android --out path is empty", summary)
+                            blocked, reason = is_sensitive_path(
+                                out_path,
+                                home_dir=self.home_dir,
+                                cwd=effective_cwd,
+                                extra_deny_patterns=self.cfg.deny_path_patterns,
+                            )
+                            if blocked:
+                                return PolicyDecision("deny", reason, summary)
+                            if not is_within_dir(out_path, self.workspace_dir, cwd=effective_cwd):
+                                return PolicyDecision(
+                                    "ask",
+                                    f"Android output path outside workspace requires approval ({out_path})",
+                                    summary,
+                                )
                         if android_action in self._allow_android_untrusted:
                             return PolicyDecision(
                                 "auto_approve",

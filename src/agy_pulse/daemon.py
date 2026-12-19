@@ -342,21 +342,31 @@ class PulseDaemon:
             data = res.get("data") or {}
             ap = data.get("action_policies")
             if isinstance(ap, dict):
-                act_desc = (
-                    f"답장 {'ON' if ap.get('reply') else 'OFF'} · "
-                    f"삭제 {'ON' if ap.get('dismiss') else 'OFF'} · "
-                    f"열기 {'ON' if ap.get('open') else 'OFF'}"
-                )
+                parts_desc = [
+                    f"답장 {'ON' if ap.get('reply') else 'OFF'}",
+                    f"삭제 {'ON' if ap.get('dismiss') else 'OFF'}",
+                    f"열기 {'ON' if ap.get('open') else 'OFF'}",
+                ]
+                if "screen_read" in ap:
+                    parts_desc.append(f"화면읽기 {'ON' if ap.get('screen_read') else 'OFF'}")
+                if "ui_control" in ap:
+                    parts_desc.append(f"화면조작 {'ON' if ap.get('ui_control') else 'OFF'}")
+                act_desc = " · ".join(parts_desc)
                 overrides = int(ap.get("per_app_overrides") or 0)
                 if overrides > 0:
                     act_desc += f" (앱별 예외 {overrides}개)"
             else:
                 act_desc = "허용" if data.get("actions_enabled") else "읽기 전용"
+            acc_line = ""
+            if "accessibility_service_connected" in data:
+                acc_state = "연결됨" if data.get("accessibility_service_connected") else "미연결"
+                fg = str(data.get("foreground_package") or "").strip()
+                acc_line = f" | 접근성: {acc_state}" + (f" ({fg})" if fg else "")
             return (
                 f"📱 {res['device_name']} 실시간 상태\n"
                 f"• 배터리: {data.get('battery_pct', '?')}% ({'충전 중' if data.get('is_charging') else '배터리'})\n"
                 f"• 네트워크: {data.get('network_type', '?')} | 화면: {'ON' if data.get('screen_on') else 'OFF'} | 벨소리: {data.get('ringer_mode', '?')}\n"
-                f"• 알림 리스너: {'연결됨' if data.get('notification_listener_connected') else '미연결'}\n"
+                f"• 알림 리스너: {'연결됨' if data.get('notification_listener_connected') else '미연결'}{acc_line}\n"
                 f"• 원격 행동: {act_desc}"
             )
 

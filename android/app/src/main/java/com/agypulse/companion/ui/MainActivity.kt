@@ -1,5 +1,6 @@
 package com.agypulse.companion.ui
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -35,6 +36,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -69,22 +71,64 @@ private enum class MainTab(val label: String, val icon: ImageVector) {
 }
 
 class MainActivity : ComponentActivity() {
+    private val navigationRequest = mutableStateOf<Pair<MainTab, Long>?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        handleNavigationIntent(intent)
         enableEdgeToEdge()
         setContent {
             AgyPulseTheme {
-                AgyPulseCompanionRoot()
+                AgyPulseCompanionRoot(navigationRequest = navigationRequest.value)
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleNavigationIntent(intent)
+    }
+
+    private fun handleNavigationIntent(intent: Intent?) {
+        val tabKey = intent?.getStringExtra(EXTRA_OPEN_TAB)?.trim()?.lowercase().orEmpty()
+        val tab = when (tabKey) {
+            TAB_CHAT -> MainTab.CHAT
+            TAB_DASHBOARD -> MainTab.DASHBOARD
+            TAB_APPS -> MainTab.APPS
+            TAB_LOGS -> MainTab.LOGS
+            TAB_SETTINGS -> MainTab.SETTINGS
+            else -> null
+        }
+        if (tab != null) {
+            navigationRequest.value = tab to System.nanoTime()
+        }
+    }
+
+    companion object {
+        const val EXTRA_OPEN_TAB = "extra_open_tab"
+        const val TAB_CHAT = "chat"
+        const val TAB_DASHBOARD = "dashboard"
+        const val TAB_APPS = "apps"
+        const val TAB_LOGS = "logs"
+        const val TAB_SETTINGS = "settings"
     }
 }
 
 @Composable
-private fun AgyPulseCompanionRoot(vm: MainViewModel = viewModel()) {
+private fun AgyPulseCompanionRoot(
+    navigationRequest: Pair<MainTab, Long>?,
+    vm: MainViewModel = viewModel(),
+) {
     val c = PulseThemeColors
     var selectedTab by rememberSaveable { mutableStateOf(MainTab.CHAT) }
     val lifecycleOwner = LocalLifecycleOwner.current
+
+    LaunchedEffect(navigationRequest) {
+        if (navigationRequest != null) {
+            selectedTab = navigationRequest.first
+        }
+    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->

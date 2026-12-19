@@ -114,7 +114,7 @@ fun SettingsScreen(
         item {
             PulseSectionHeader(
                 title = "전역 행동 · 도구 지시 보안",
-                subtitle = "각 행동을 독립적으로 켜고 끌 수 있습니다 (읽기 조회는 항상 허용)",
+                subtitle = "각 행동을 독립적으로 켜고 끌 수 있습니다 (화면 읽기·조작은 접근성 서비스 필요)",
             )
             Spacer(Modifier.height(8.dp))
             PulseCard(contentPadding = 16.dp) {

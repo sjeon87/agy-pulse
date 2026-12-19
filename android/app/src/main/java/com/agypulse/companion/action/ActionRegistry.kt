@@ -30,19 +30,33 @@ data class ActionExecutionContext(
     val settingsProvider: () -> BridgeSettings,
     val deviceStatusProvider: DeviceStatusProvider,
     val notifications: NotificationController,
+    val screen: ScreenInteractionController = NoOpScreenInteractionController,
 )
 
 /**
  * Extensible tool/action interface with centralized global + per-app policy enforcement.
  * Future Android actions (app.launch, clipboard.write, accessibility.tap, etc.) only need
- * to implement this interface and optionally override `resolveTargetPackage`.
+ * to implement this interface and optionally override `resolveTargetPackage` / `resolveTargetPackages`.
  */
 interface ActionHandler {
     val capability: CapabilitySpec
+
+    /**
+     * Device-side permission key evaluated in BridgeSettings (global + per-app), or null if
+     * ungated on device (e.g., passive status/notification readouts).
+     */
+    val policyKey: String?
+        get() = if (capability.kind == "read") null else capability.name
+
     val supportsPerAppPolicy: Boolean
         get() = false
 
+    fun isServiceReady(ctx: ActionExecutionContext): Boolean = true
+
     fun resolveTargetPackage(params: JsonObject, ctx: ActionExecutionContext): String? = null
+
+    fun resolveTargetPackages(params: JsonObject, ctx: ActionExecutionContext): List<String> =
+        listOfNotNull(resolveTargetPackage(params, ctx))
 
     suspend fun execute(params: JsonObject, ctx: ActionExecutionContext): ActionResult
 }
@@ -67,26 +81,47 @@ class ActionRegistry(handlers: List<ActionHandler>) {
                 message = "Action '${command.action}' is not registered on this device",
             )
 
-        if (handler.capability.kind != "read") {
+        val permKey = handler.policyKey
+        if (permKey != null) {
             val settings = ctx.settingsProvider()
-            val targetPkg = runCatching { handler.resolveTargetPackage(command.params, ctx) }.getOrNull()
+            val targetPkgs = runCatching { handler.resolveTargetPackages(command.params, ctx) }
+                .getOrDefault(emptyList())
+                .filter { it.isNotBlank() }
+                .distinct()
 
-            if (targetPkg != null) {
-                val decision = settings.evaluateActionPolicy(command.action, targetPkg)
-                if (!decision.allowed) {
-                    return ActionResult.Failure("ACTION_DISABLED", decision.reason)
+            if (targetPkgs.isNotEmpty()) {
+                // Fail-closed across all visible windows (e.g., split-screen banking app):
+                // if ANY visible target app explicitly denies this permission, block immediately.
+                for (pkg in targetPkgs) {
+                    val decision = settings.evaluateActionPolicy(permKey, pkg)
+                    if (!decision.allowed && decision.source == "app:$pkg") {
+                        return ActionResult.Failure("ACTION_DISABLED", decision.reason)
+                    }
+                }
+                val primaryDecision = settings.evaluateActionPolicy(permKey, targetPkgs.first())
+                if (!primaryDecision.allowed) {
+                    return ActionResult.Failure("ACTION_DISABLED", primaryDecision.reason)
                 }
             } else if (!handler.supportsPerAppPolicy) {
-                val decision = settings.evaluateActionPolicy(command.action, null)
+                val decision = settings.evaluateActionPolicy(permKey, null)
                 if (!decision.allowed) {
                     return ActionResult.Failure("ACTION_DISABLED", decision.reason)
                 }
             } else {
-                // Per-app-capable handler couldn't resolve targetPkg (e.g. missing key, disconnected listener,
-                // or notification already cleared). Fail fast if neither global nor any per-app override enables it;
-                // otherwise let handler return accurate PERMISSION_DENIED / INVALID_PARAMS / NOT_FOUND.
-                if (!settings.isGlobalActionAllowed(command.action) && !settings.hasAnyPerAppAllow(command.action)) {
-                    val decision = settings.evaluateActionPolicy(command.action, null)
+                // Per-app-capable handler couldn't resolve a target package.
+                // 1) If neither global nor any per-app override enables it -> fail fast with ACTION_DISABLED.
+                if (!settings.isGlobalActionAllowed(permKey) && !settings.hasAnyPerAppAllow(permKey)) {
+                    val decision = settings.evaluateActionPolicy(permKey, null)
+                    return ActionResult.Failure("ACTION_DISABLED", decision.reason)
+                }
+                // 2) If required system service IS ready yet foreground/target is unknown (e.g., lock screen
+                //    when only a specific app was allowed via per-app ALLOW), deny unless global is ON
+                //    (for param-based targets like notification key / app launch, let handler validate params/NOT_FOUND).
+                if (handler.isServiceReady(ctx) &&
+                    !settings.isGlobalActionAllowed(permKey) &&
+                    command.action in SCREEN_FOREGROUND_ACTIONS
+                ) {
+                    val decision = settings.evaluateActionPolicy(permKey, null)
                     return ActionResult.Failure("ACTION_DISABLED", decision.reason)
                 }
             }
@@ -102,6 +137,15 @@ class ActionRegistry(handlers: List<ActionHandler>) {
     }
 
     companion object {
+        private val SCREEN_FOREGROUND_ACTIONS: Set<String> = setOf(
+            "screen.capture",
+            "ui.tree",
+            "ui.tap",
+            "ui.swipe",
+            "ui.input_text",
+            "device.key",
+        )
+
         fun defaultRegistry(): ActionRegistry = ActionRegistry(
             listOf(
                 DeviceStatusAction(),
@@ -109,6 +153,13 @@ class ActionRegistry(handlers: List<ActionHandler>) {
                 NotificationReplyAction(),
                 NotificationDismissAction(),
                 NotificationOpenAction(),
+                ScreenCaptureAction(),
+                UiTreeAction(),
+                UiTapAction(),
+                UiSwipeAction(),
+                UiInputTextAction(),
+                DeviceKeyAction(),
+                AppLaunchAction(),
             ),
         )
     }
