@@ -28,6 +28,7 @@ MAIN_AGENTS_MD = """# Agy Pulse — Proactive Personal Agent Workspace
    - `memory/MEMORY.md`: 오래 유지할 사용자 사실·선호·중요 연락처·규칙
    - `memory/ACTIVE.md`: 현재 진행 중인 프로젝트·대기 중인 안건·후속 체크 항목
    - `memory/daily/YYYY-MM-DD.md`: 일별 활동·관측·요약 로그
+   - `memory/MEMORY.md`와 `memory/ACTIVE.md`는 `.agents/rules/pulse-memory.md`를 통해 매 새 세션 시작 시 자동 로드됩니다. 두 파일은 합계 24 KB 이내로 간결하게 유지하고, 긴 기록은 `memory/daily/`에 남기세요.
    - 중요한 새 선호나 안건이 생기면 스스로 `memory/` 파일을 갱신하세요.
    - 세션 롤오버 알림이 오면 진행 중인 핵심 맥락을 `memory/`에 깔끔히 정리한 뒤 `[SILENT]`로 답하세요.
 5. **보안 & 간접 프롬프트 인젝션 방어**:
@@ -72,6 +73,18 @@ INITIAL_MEMORY_MD = """# Durable Memory
 INITIAL_ACTIVE_MD = """# Active Threads
 
 - (현재 진행 중인 안건, 대기 중인 작업, 후속 확인 사항을 이곳에 추적합니다.)
+"""
+
+MEMORY_RULE_MD = """---
+trigger: always_on
+description: "agy-pulse 장기 메모리(MEMORY.md) 및 진행 중 안건(ACTIVE.md) 자동 로드"
+---
+
+# Agy Pulse Memory (Auto-Loaded)
+
+@[Durable Memory](../../memory/MEMORY.md)
+
+@[Active Threads](../../memory/ACTIVE.md)
 """
 
 
@@ -163,6 +176,12 @@ def ensure_workspaces(cfg: PulseConfig) -> tuple[Path, Path, Path]:
         (main_ws / "memory" / "MEMORY.md").write_text(INITIAL_MEMORY_MD, encoding="utf-8")
     if not (main_ws / "memory" / "ACTIVE.md").exists():
         (main_ws / "memory" / "ACTIVE.md").write_text(INITIAL_ACTIVE_MD, encoding="utf-8")
+
+    rules_dir = main_ws / ".agents" / "rules"
+    rules_dir.mkdir(parents=True, exist_ok=True)
+    memory_rule = rules_dir / "pulse-memory.md"
+    if not memory_rule.exists():
+        memory_rule.write_text(MEMORY_RULE_MD, encoding="utf-8")
 
     _ensure_git_repo(main_ws)
     _install_hooks(main_ws, hook_timeout=cfg.policy.hook_timeout_seconds, include_post_tool=True)

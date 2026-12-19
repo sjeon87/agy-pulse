@@ -185,3 +185,24 @@ def test_hook_server_and_scripts_end_to_end(tmp_path: Path) -> None:
             store.close()
 
     asyncio.run(_run())
+
+
+def test_ensure_workspaces_installs_memory_autoload_rule(tmp_path: Path) -> None:
+    cfg = PulseConfig(home_dir=tmp_path / "pulse")
+    main_ws, triage_ws, _ = ensure_workspaces(cfg)
+
+    rule_path = main_ws / ".agents" / "rules" / "pulse-memory.md"
+    assert rule_path.is_file()
+    content = rule_path.read_text(encoding="utf-8")
+    assert "trigger: always_on" in content
+    assert "@[Durable Memory](../../memory/MEMORY.md)" in content
+    assert "@[Active Threads](../../memory/ACTIVE.md)" in content
+
+    # Triage workspace stays strictly isolated without main memory rule
+    assert not (triage_ws / ".agents" / "rules" / "pulse-memory.md").exists()
+
+    # Subsequent ensure_workspaces() calls preserve user customizations
+    custom = content + "\n# user note\n"
+    rule_path.write_text(custom, encoding="utf-8")
+    ensure_workspaces(cfg)
+    assert rule_path.read_text(encoding="utf-8") == custom
