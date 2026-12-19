@@ -22,6 +22,7 @@ Your signed-in **Google Antigravity CLI (`agy`)** directly owns all tools, skill
   ├─ Email    : Read-only IMAP IDLE push (automatic polling fallback)
   ├─ Calendar : CalDAV / ICS URL / local .ics (RFC 5545 + RRULE, upcoming & change alerts)
   ├─ Webhook  : Local async HTTP server (/hooks/<route>, HMAC-SHA256 / Bearer verification)
+  ├─ Android  : Bidirectional WebSocket bridge (/ws + /healthz, notifications, device context & actions)
   └─ Schedule : SQLite Cron + one-shot timers (self-schedulable by agy)
           │
           ▼  Event (dedupe · quiet-hours · trust tag)
@@ -56,7 +57,7 @@ Your signed-in **Google Antigravity CLI (`agy`)** directly owns all tools, skill
 | Any tool call on the `triage` pipe | Always **denied** |
 | Protected paths (`.env`, `config.toml`, `pulse.db`, `run/`, `~/.ssh`, `~/.aws`, etc.) | Always **denied** |
 | Read-only built-in tools (`read_file`, `grep_search`, `search_web`, etc.) | **Auto-approved** |
-| Allowlisted read-only shell commands (e.g. `himalaya envelope list`, `git status`, no shell metacharacters) | **Auto-approved** |
+| Allowlisted read-only shell commands (e.g. `himalaya envelope list`, `agy-pulse android status/notifications`, `git status`, no shell metacharacters) | **Auto-approved** |
 | Any write/external tool while kill switch (`/stop`) is active | **Denied** |
 | Trusted turns (Telegram / schedule / calendar) writing `workspace/memory/` or running `agy-pulse schedule` | **Auto-approved** |
 | Untrusted turns (email / webhook) invoking any write/shell/MCP/schedule tool, or general shell/external mutations | **Telegram inline button approval** (auto-denied on timeout) |
@@ -77,6 +78,7 @@ uv run agy-pulse init
    # PULSE_EMAIL_PASSWORD=...
    # PULSE_CALDAV_PASSWORD=...
    # PULSE_WEBHOOK_SECRET=...
+   # PULSE_ANDROID_TOKEN=...      # generate via `uv run agy-pulse android token-gen`
    ```
 2. Edit `~/.agy-pulse/config.toml` and set `[telegram]` `chat_id` and `allowed_users` (required — empty `allowed_users` ignores all incoming messages by default), then enable desired sensors (`email`, `calendar`, `webhook`).
 3. Verify and run:
@@ -134,6 +136,28 @@ uv run agy-pulse schedule list
 uv run agy-pulse webhook-test github --body '{"action":"opened","title":"PR #12"}'
 ```
 
+## Android Notification Sensor & Action Bridge (`android/`)
+
+The companion Android app (`android/`, Kotlin + Jetpack Compose + Room offline queue + OkHttp WebSocket) connects over a single persistent WebSocket (zero-dependency RFC 6455 on the daemon side) to forward notifications/device context and execute future tool/action directives. See [docs/android-protocol.md](docs/android-protocol.md) and [android/README.md](android/README.md).
+
+```bash
+# 1. Generate Bearer token and add PULSE_ANDROID_TOKEN=... to ~/.agy-pulse/.env
+uv run agy-pulse android token-gen
+
+# 2. Build & sideload the Android Companion APK
+cd android && ./gradlew assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+
+# 3. Query device / invoke actions (read commands auto-approved; mutating actions gated by Telegram PreToolUse + device switch)
+uv run agy-pulse android devices
+uv run agy-pulse android capabilities
+uv run agy-pulse android status
+uv run agy-pulse android notifications
+uv run agy-pulse android reply --key "<notification_key>" --text "On my way!"
+uv run agy-pulse android dismiss --key "<notification_key>"
+uv run agy-pulse android call <future.action> --params '{"arg":"val"}'
+```
+
 ## Telegram Remote Commands
 
 Handled immediately by the daemon without waiting on an active `agy` turn:
@@ -148,6 +172,7 @@ Handled immediately by the daemon without waiting on an active `agy` turn:
 - `/triage [on|off]`: Toggle the lightweight triage pipe live
 - `/schedule`: List active scheduled jobs
 - `/digest`: Immediately run a briefing over buffered digest items
+- `/android [status|notifs]`: Inspect connected Android devices, live status, and active notifications
 - `/cancel`: Abort a stuck main turn
 
 ## Development & Tests

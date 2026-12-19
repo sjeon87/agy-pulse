@@ -22,6 +22,7 @@
   ├─ Email    : IMAP IDLE 실시간 푸시 (읽기전용 SELECT, 폴링 자동 폴백)
   ├─ Calendar : CalDAV / ICS URL / 로컬 .ics (RFC 5545 + RRULE, 임박/변경 감지)
   ├─ Webhook  : 로컬 HTTP 서버 (/hooks/<route>, HMAC-SHA256 / Bearer 검증)
+  ├─ Android  : 양방향 WebSocket 브리지 (/ws + /healthz, 알림·기기 컨텍스트·원격 행동 지시)
   └─ Schedule : SQLite Cron + 일회성 타이머 (agy가 직접 자기 예약 가능)
           │
           ▼  Event (dedupe · quiet-hours · trust tag)
@@ -56,7 +57,7 @@
 | `triage` 파이프의 모든 도구 호출 | 무조건 **차단 (`deny`)** |
 | 민감 경로(`.env`, `config.toml`, `pulse.db`, `run/`, `~/.ssh`, `~/.aws` 등) | 무조건 **차단 (`deny`)** |
 | 읽기 전용 내장 도구 (`read_file`, `grep_search`, `search_web` 등) | **자동 허용** |
-| 허용된 읽기 전용 셸 명령 (`himalaya envelope list`, `git status` 등, 메타문자 없음) | **자동 허용** |
+| 허용된 읽기 전용 셸 명령 (`himalaya envelope list`, `agy-pulse android status/notifications`, `git status` 등, 메타문자 없음) | **자동 허용** |
 | 킬 스위치(`/stop`) 활성 중 모든 쓰기/외부 도구 | **차단 (`deny`)** |
 | 신뢰 턴(텔레그램/예약/캘린더)의 `workspace/memory/` 편집 및 `agy-pulse schedule` | **자동 허용** |
 | 비신뢰 턴(이메일/웹훅)의 모든 쓰기·셸·MCP·예약, 또는 일반 셸·외부 전송 | **텔레그램 인라인 버튼 승인** (타임아웃 시 자동 거절) |
@@ -77,6 +78,7 @@ uv run agy-pulse init
    # PULSE_EMAIL_PASSWORD=...
    # PULSE_CALDAV_PASSWORD=...
    # PULSE_WEBHOOK_SECRET=...
+   # PULSE_ANDROID_TOKEN=...      # `uv run agy-pulse android token-gen` 으로 생성
    ```
 2. `~/.agy-pulse/config.toml`에서 `[telegram]`의 `chat_id`와 `allowed_users` 설정 (필수 — `allowed_users`가 비어 있으면 보안을 위해 모든 수신 메시지를 무시합니다).
 3. 연결 점검 및 실행:
@@ -134,6 +136,39 @@ uv run agy-pulse schedule list
 uv run agy-pulse webhook-test github --body '{"action":"opened","title":"PR #12"}'
 ```
 
+## 안드로이드 알림 센서 & 양방향 행동 브리지 (`android/`)
+
+안드로이드 동반 앱(`android/`, Kotlin + Jetpack Compose + Room 오프라인 큐 + OkHttp WebSocket)을 통해 **실시간 알림·기기 상태 수집**과 **향후 도구 사용·행동 지시 확장**을 단일 WebSocket 연결로 처리합니다. 상세 프로토콜은 [docs/android-protocol.md](docs/android-protocol.md), 앱 빌드·설치는 [android/README.md](android/README.md)를 참고하세요.
+
+1. 토큰 생성 및 설정:
+   ```bash
+   uv run agy-pulse android token-gen
+   # ~/.agy-pulse/.env 에 PULSE_ANDROID_TOKEN=<생성된 토큰> 추가
+   ```
+   `~/.agy-pulse/config.toml`에서 `[android]` 활성화 (Tailscale 직결 시 `host = "0.0.0.0"` 또는 Tailscale IP 지정):
+   ```toml
+   [android]
+   enabled = true
+   host = "0.0.0.0"
+   port = 8766
+   vip_packages = ["com.kakao.talk"]
+   ```
+2. APK 빌드 및 설치:
+   ```bash
+   cd android && ./gradlew assembleDebug
+   adb install -r app/build/outputs/apk/debug/app-debug.apk
+   ```
+3. CLI / 에이전트 도구 호출 (읽기 명령은 자동 허용, 쓰기·행동 명령은 텔레그램 `PreToolUse` 승인 + 기기 측 안전 스위치 이중 게이트):
+   ```bash
+   uv run agy-pulse android devices
+   uv run agy-pulse android capabilities
+   uv run agy-pulse android status
+   uv run agy-pulse android notifications
+   uv run agy-pulse android reply --key "<notification_key>" --text "확인했습니다!"
+   uv run agy-pulse android dismiss --key "<notification_key>"
+   uv run agy-pulse android call <future.action> --params '{"arg":"val"}'
+   ```
+
 ## 텔레그램 원격 제어 명령
 
 - `/status`: 데몬 가동 시간, 메인/트리아지 파이프 상태, 캐시/토큰 사용량, 승인 대기·예약 수
@@ -146,6 +181,7 @@ uv run agy-pulse webhook-test github --body '{"action":"opened","title":"PR #12"
 - `/triage [on|off]`: 경량 트리아지 파이프 실시간 토글
 - `/schedule`: 활성 예약 목록 조회
 - `/digest`: 버퍼에 쌓인 다이제스트 브리핑 즉시 생성
+- `/android [status|notifs]`: 연결된 안드로이드 기기·실시간 상태·활성 알림 조회
 - `/cancel`: 응답이 지연된 메인 턴 중단
 
 ## 개발 및 테스트

@@ -1,0 +1,41 @@
+package com.agypulse.companion.action
+
+import android.os.Build
+import com.agypulse.companion.BuildConfig
+import com.agypulse.companion.protocol.CapabilitySpec
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+
+class DeviceStatusAction : ActionHandler {
+    override val capability: CapabilitySpec = CapabilitySpec(
+        name = "device.status",
+        kind = "read",
+        description = "Read battery, charging, network, screen, ringer, and listener state",
+        paramsSchema = emptyMap(),
+    )
+
+    override suspend fun execute(params: JsonObject, ctx: ActionExecutionContext): ActionResult {
+        val snap = ctx.deviceStatusProvider.currentSnapshot()
+        val s = ctx.settingsProvider()
+        val data = buildJsonObject {
+            put("device_id", s.deviceId)
+            put("device_name", s.deviceName)
+            put("model", Build.MODEL ?: "")
+            put("android_version", Build.VERSION.RELEASE ?: "")
+            put("sdk_int", Build.VERSION.SDK_INT)
+            put("app_version", BuildConfig.VERSION_NAME)
+            put("battery_pct", snap.batteryPct)
+            put("is_charging", snap.isCharging)
+            put("charge_source", snap.chargeSource)
+            put("network_type", snap.networkType)
+            put("screen_on", snap.screenOn)
+            put("device_locked", snap.deviceLocked)
+            put("ringer_mode", snap.ringerMode)
+            put("notification_listener_connected", snap.notificationListenerConnected)
+            put("actions_enabled", snap.actionsEnabled)
+            put("active_notification_count", snap.activeNotificationCount)
+        }
+        return ActionResult.Success(data)
+    }
+}

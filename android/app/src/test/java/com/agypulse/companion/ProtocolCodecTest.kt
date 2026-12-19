@@ -1,0 +1,106 @@
+package com.agypulse.companion
+
+import com.agypulse.companion.protocol.CapabilitySpec
+import com.agypulse.companion.protocol.DeviceContextSnapshot
+import com.agypulse.companion.protocol.IncomingServerFrame
+import com.agypulse.companion.protocol.ProtocolCodec
+import com.agypulse.companion.protocol.PulseJson
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ProtocolCodecTest {
+
+    @Test
+    fun encodesHelloWithCapabilitiesAndVersion() {
+        val raw = ProtocolCodec.encodeHello(
+            deviceId = "s25u-1",
+            deviceName = "Galaxy S25 Ultra",
+            model = "SM-S938N",
+            androidVersion = "15",
+            sdkInt = 35,
+            appVersion = "0.1.0",
+            sensors = listOf("notification", "device_state"),
+            capabilities = listOf(
+                CapabilitySpec(
+                    name = "notification.reply",
+                    kind = "action",
+                    description = "Reply inline",
+                    paramsSchema = mapOf("key" to "string", "text" to "string"),
+                ),
+            ),
+        )
+        val obj = PulseJson.parseToJsonElement(raw).jsonObject
+        assertEquals(1, obj["v"]!!.jsonPrimitive.int)
+        assertEquals("hello", obj["type"]!!.jsonPrimitive.content)
+        assertEquals("s25u-1", obj["device_id"]!!.jsonPrimitive.content)
+        assertEquals(1, obj["capabilities"]!!.jsonArray.size)
+        assertEquals(
+            "notification.reply",
+            obj["capabilities"]!!.jsonArray[0].jsonObject["name"]!!.jsonPrimitive.content,
+        )
+    }
+
+    @Test
+    fun encodesEventContextAndCommandResult() {
+        val evRaw = ProtocolCodec.encodeEvent(
+            eventId = "and_1",
+            deviceId = "s25u-1",
+            timestampMs = 1797660000000L,
+            kind = "notification.posted",
+            dedupeKey = "notif:com.kakao.talk:abc",
+            priority = "normal",
+            data = buildJsonObject { put("title", "홍길동") },
+        )
+        val evObj = PulseJson.parseToJsonElement(evRaw).jsonObject
+        assertEquals("event", evObj["type"]!!.jsonPrimitive.content)
+        assertEquals("홍길동", evObj["data"]!!.jsonObject["title"]!!.jsonPrimitive.content)
+
+        val ctxRaw = ProtocolCodec.encodeContext(
+            deviceId = "s25u-1",
+            timestampMs = 1797660000000L,
+            context = DeviceContextSnapshot(batteryPct = 88, isCharging = true, networkType = "wifi"),
+        )
+        val ctxObj = PulseJson.parseToJsonElement(ctxRaw).jsonObject
+        assertEquals("context", ctxObj["type"]!!.jsonPrimitive.content)
+        assertEquals(88, ctxObj["data"]!!.jsonObject["battery_pct"]!!.jsonPrimitive.int)
+
+        val resRaw = ProtocolCodec.encodeCommandResult(
+            commandId = "cmd_1",
+            ok = true,
+            data = buildJsonObject { put("replied", true) },
+        )
+        val resObj = PulseJson.parseToJsonElement(resRaw).jsonObject
+        assertEquals("command_result", resObj["type"]!!.jsonPrimitive.content)
+        assertTrue(resObj["ok"]!!.jsonPrimitive.boolean)
+    }
+
+    @Test
+    fun decodesServerFramesAccurately() {
+        val helloAck = ProtocolCodec.decodeServerFrame(
+            """{"v":1,"type":"hello_ack","session_id":"asess_1","server_version":"0.1.0","heartbeat_interval_sec":30}""",
+        ) as IncomingServerFrame.HelloAck
+        assertEquals("asess_1", helloAck.sessionId)
+        assertEquals(30, helloAck.heartbeatIntervalSec)
+
+        val evAck = ProtocolCodec.decodeServerFrame(
+            """{"v":1,"type":"event_ack","event_id":"and_1","status":"accepted"}""",
+        ) as IncomingServerFrame.EventAck
+        assertEquals("and_1", evAck.eventId)
+        assertEquals("accepted", evAck.status)
+
+        val cmd = ProtocolCodec.decodeServerFrame(
+            """{"v":1,"type":"command","command_id":"cmd_42","action":"notification.reply","params":{"key":"k1","text":"hi"},"timeout_ms":10000}""",
+        ) as IncomingServerFrame.Command
+        assertEquals("cmd_42", cmd.command.commandId)
+        assertEquals("notification.reply", cmd.command.action)
+        assertEquals("hi", cmd.command.params["text"]!!.jsonPrimitive.content)
+    }
+}

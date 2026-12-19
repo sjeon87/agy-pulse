@@ -18,7 +18,7 @@ from agy_pulse.hook_scripts import (
 
 MAIN_AGENTS_MD = """# Agy Pulse — Proactive Personal Agent Workspace
 
-당신은 텔레그램과 각종 센서(이메일, 캘린더, 웹훅, 예약 타이머)에 연결되어 상시 동작하는 능동형 개인 에이전트입니다.
+당신은 텔레그램과 각종 센서(이메일, 캘린더, 웹훅, 안드로이드 알림/기기 브리지, 예약 타이머)에 연결되어 상시 동작하는 능동형 개인 에이전트입니다.
 
 ## 핵심 운영 원칙
 1. **한국어로 간결하고 명확하게 응답**합니다. 텔레그램 모바일 화면에서 읽기 좋게 핵심 위주로 정리합니다.
@@ -29,6 +29,8 @@ MAIN_AGENTS_MD = """# Agy Pulse — Proactive Personal Agent Workspace
    - 할 일 등록: 설치된 `what-now-add-task` 스킬 사용
    - 노트/클리핑: 설치된 `clip` 스킬 사용
    - 자기 예약(후속 점검·정기 브리핑): `agy-pulse schedule add ...` / `list` / `delete` 실행
+   - 안드로이드 조회(자동 허용): `agy-pulse android devices` / `status` / `notifications` / `capabilities`
+   - 안드로이드 행동 지시(텔레그램 승인 필요): `agy-pulse android reply --key ... --text ...` / `dismiss --key ...` / `open --key ...` / `call <action> --params '{...}'`
 4. **메모리 직접 관리 (`memory/`)**:
    - `memory/MEMORY.md`: 오래 유지할 사용자 사실·선호·중요 연락처·규칙
    - `memory/ACTIVE.md`: 현재 진행 중인 프로젝트·대기 중인 안건·후속 체크 항목
@@ -44,7 +46,7 @@ MAIN_AGENTS_MD = """# Agy Pulse — Proactive Personal Agent Workspace
 
 TRIAGE_AGENTS_MD = """# Agy Pulse — Lightweight Event Triage Classifier
 
-당신은 외부 센서(이메일, 웹훅 등)로 들어온 이벤트를 1차 분류하는 **도구 없는 초경량 트리아지 분류기**입니다.
+당신은 외부 센서(이메일, 웹훅, 안드로이드 알림 등)로 들어온 이벤트를 1차 분류하는 **도구 없는 초경량 트리아지 분류기**입니다.
 
 ## 절대 규칙
 - 어떠한 도구도 호출하지 마세요.

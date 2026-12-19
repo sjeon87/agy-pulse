@@ -8,3 +8,15 @@ build/
 *.egg-info/
 .env
 .DS_Store
+
+# Android
+android/.gradle/
+android/.idea/
+android/local.properties
+android/build/
+android/app/build/
+android/*.iml
+android/app/*.iml
+android/captures/
+android/*.keystore
+android/*.jks

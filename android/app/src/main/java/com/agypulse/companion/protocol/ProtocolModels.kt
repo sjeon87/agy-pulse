@@ -1,0 +1,257 @@
+package com.agypulse.companion.protocol
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+import kotlinx.serialization.json.put
+
+object ProtocolConstants {
+    const val VERSION = 1
+}
+
+val PulseJson: Json = Json {
+    ignoreUnknownKeys = true
+    encodeDefaults = true
+    explicitNulls = true
+}
+
+@Serializable
+data class CapabilitySpec(
+    val name: String,
+    val kind: String, // "read" | "action"
+    val description: String,
+    @SerialName("params_schema") val paramsSchema: Map<String, String> = emptyMap(),
+)
+
+@Serializable
+data class NotificationMessageItem(
+    val sender: String = "",
+    val text: String = "",
+    @SerialName("timestamp_ms") val timestampMs: Long = 0L,
+)
+
+@Serializable
+data class NotificationPayload(
+    val key: String,
+    @SerialName("package_name") val packageName: String,
+    @SerialName("app_name") val appName: String,
+    @SerialName("channel_id") val channelId: String = "",
+    val category: String = "",
+    val title: String = "",
+    val text: String = "",
+    @SerialName("big_text") val bigText: String = "",
+    @SerialName("sub_text") val subText: String = "",
+    @SerialName("conversation_title") val conversationTitle: String = "",
+    val messages: List<NotificationMessageItem> = emptyList(),
+    @SerialName("post_time_ms") val postTimeMs: Long = 0L,
+    @SerialName("is_ongoing") val isOngoing: Boolean = false,
+    @SerialName("is_clearable") val isClearable: Boolean = true,
+    @SerialName("is_group_summary") val isGroupSummary: Boolean = false,
+    @SerialName("can_reply") val canReply: Boolean = false,
+    @SerialName("reply_action_title") val replyActionTitle: String = "",
+    val actions: List<String> = emptyList(),
+)
+
+@Serializable
+data class DeviceContextSnapshot(
+    @SerialName("battery_pct") val batteryPct: Int = -1,
+    @SerialName("is_charging") val isCharging: Boolean = false,
+    @SerialName("charge_source") val chargeSource: String = "none",
+    @SerialName("network_type") val networkType: String = "none",
+    @SerialName("screen_on") val screenOn: Boolean = true,
+    @SerialName("device_locked") val deviceLocked: Boolean = false,
+    @SerialName("ringer_mode") val ringerMode: String = "unknown",
+    @SerialName("notification_listener_connected") val notificationListenerConnected: Boolean = false,
+    @SerialName("actions_enabled") val actionsEnabled: Boolean = false,
+    @SerialName("active_notification_count") val activeNotificationCount: Int = 0,
+)
+
+data class IncomingCommand(
+    val commandId: String,
+    val action: String,
+    val params: JsonObject,
+    val timeoutMs: Long,
+)
+
+sealed interface IncomingServerFrame {
+    data class HelloAck(
+        val sessionId: String,
+        val serverVersion: String,
+        val heartbeatIntervalSec: Int,
+    ) : IncomingServerFrame
+
+    data class EventAck(
+        val eventId: String,
+        val status: String,
+    ) : IncomingServerFrame
+
+    data class Command(val command: IncomingCommand) : IncomingServerFrame
+
+    data class Ping(val tsMs: Long) : IncomingServerFrame
+    data class Pong(val tsMs: Long) : IncomingServerFrame
+    data class Unknown(val type: String) : IncomingServerFrame
+}
+
+object ProtocolCodec {
+
+    fun encodeHello(
+        deviceId: String,
+        deviceName: String,
+        model: String,
+        androidVersion: String,
+        sdkInt: Int,
+        appVersion: String,
+        sensors: List<String>,
+        capabilities: List<CapabilitySpec>,
+    ): String {
+        val obj = buildJsonObject {
+            put("v", ProtocolConstants.VERSION)
+            put("type", "hello")
+            put("device_id", deviceId)
+            put("device_name", deviceName)
+            put("model", model)
+            put("android_version", androidVersion)
+            put("sdk_int", sdkInt)
+            put("app_version", appVersion)
+            put("sensors", buildJsonArray { sensors.forEach { add(JsonPrimitive(it)) } })
+            put(
+                "capabilities",
+                buildJsonArray {
+                    capabilities.forEach { cap ->
+                        add(
+                            buildJsonObject {
+                                put("name", cap.name)
+                                put("kind", cap.kind)
+                                put("description", cap.description)
+                                put(
+                                    "params_schema",
+                                    buildJsonObject {
+                                        cap.paramsSchema.forEach { (k, v) -> put(k, v) }
+                                    },
+                                )
+                            },
+                        )
+                    }
+                },
+            )
+        }
+        return obj.toString()
+    }
+
+    fun encodeEvent(
+        eventId: String,
+        deviceId: String,
+        timestampMs: Long,
+        kind: String,
+        dedupeKey: String,
+        priority: String,
+        data: JsonObject,
+    ): String {
+        val obj = buildJsonObject {
+            put("v", ProtocolConstants.VERSION)
+            put("type", "event")
+            put("event_id", eventId)
+            put("device_id", deviceId)
+            put("timestamp_ms", timestampMs)
+            put("kind", kind)
+            put("dedupe_key", dedupeKey)
+            put("priority", priority)
+            put("data", data)
+        }
+        return obj.toString()
+    }
+
+    fun encodeContext(
+        deviceId: String,
+        timestampMs: Long,
+        context: DeviceContextSnapshot,
+    ): String {
+        val dataObj = PulseJson.encodeToJsonElement(DeviceContextSnapshot.serializer(), context).jsonObject
+        val obj = buildJsonObject {
+            put("v", ProtocolConstants.VERSION)
+            put("type", "context")
+            put("device_id", deviceId)
+            put("timestamp_ms", timestampMs)
+            put("data", dataObj)
+        }
+        return obj.toString()
+    }
+
+    fun encodeCommandResult(
+        commandId: String,
+        ok: Boolean,
+        data: JsonElement? = null,
+        error: String? = null,
+        errorCode: String? = null,
+    ): String {
+        val obj = buildJsonObject {
+            put("v", ProtocolConstants.VERSION)
+            put("type", "command_result")
+            put("command_id", commandId)
+            put("ok", ok)
+            put("data", data ?: JsonNull)
+            put("error", error?.let { JsonPrimitive(it) } ?: JsonNull)
+            put("error_code", errorCode?.let { JsonPrimitive(it) } ?: JsonNull)
+        }
+        return obj.toString()
+    }
+
+    fun encodePing(tsMs: Long): String = buildJsonObject {
+        put("v", ProtocolConstants.VERSION)
+        put("type", "ping")
+        put("ts_ms", tsMs)
+    }.toString()
+
+    fun encodePong(tsMs: Long): String = buildJsonObject {
+        put("v", ProtocolConstants.VERSION)
+        put("type", "pong")
+        put("ts_ms", tsMs)
+    }.toString()
+
+    fun decodeServerFrame(raw: String): IncomingServerFrame {
+        val obj = PulseJson.parseToJsonElement(raw).jsonObject
+        val type = obj["type"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
+        return when (type) {
+            "hello_ack" -> IncomingServerFrame.HelloAck(
+                sessionId = obj["session_id"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                serverVersion = obj["server_version"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                heartbeatIntervalSec = obj["heartbeat_interval_sec"]?.jsonPrimitive?.intOrNull ?: 30,
+            )
+
+            "event_ack" -> IncomingServerFrame.EventAck(
+                eventId = obj["event_id"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                status = obj["status"]?.jsonPrimitive?.contentOrNull ?: "accepted",
+            )
+
+            "command" -> IncomingServerFrame.Command(
+                IncomingCommand(
+                    commandId = obj["command_id"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    action = obj["action"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    params = obj["params"] as? JsonObject ?: buildJsonObject {},
+                    timeoutMs = obj["timeout_ms"]?.jsonPrimitive?.longOrNull ?: 15_000L,
+                ),
+            )
+
+            "ping" -> IncomingServerFrame.Ping(
+                tsMs = obj["ts_ms"]?.jsonPrimitive?.longOrNull ?: System.currentTimeMillis(),
+            )
+
+            "pong" -> IncomingServerFrame.Pong(
+                tsMs = obj["ts_ms"]?.jsonPrimitive?.longOrNull ?: System.currentTimeMillis(),
+            )
+
+            else -> IncomingServerFrame.Unknown(type)
+        }
+    }
+}

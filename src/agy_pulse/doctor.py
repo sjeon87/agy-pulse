@@ -172,6 +172,13 @@ def run_doctor(cfg: PulseConfig, *, live: bool = False) -> list[CheckResult]:
             f"enabled={cfg.webhook.enabled} bind={cfg.webhook.host}:{cfg.webhook.port} auth={cfg.webhook.require_auth}",
         )
     )
+    results.append(
+        CheckResult(
+            "android-sensor",
+            (not cfg.android.enabled) or (not cfg.android.require_auth) or bool(cfg.android.token()),
+            f"enabled={cfg.android.enabled} bind={cfg.android.host}:{cfg.android.port} auth={cfg.android.require_auth} token={'set' if cfg.android.token() else 'MISSING'}",
+        )
+    )
 
     # 7. Companion CLI skills (himalaya, git)
     him = shutil.which("himalaya")

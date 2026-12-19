@@ -11,6 +11,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import secrets
 import sys
 from urllib import request as urlrequest
 from zoneinfo import ZoneInfo
@@ -23,6 +24,7 @@ from agy_pulse.env import load_dotenv_files
 from agy_pulse.hook_server import HookServer
 from agy_pulse.pipe_factory import create_pipe_worker
 from agy_pulse.policy import PolicyEngine
+from agy_pulse.sensors.android import AndroidCommandError, call_android_ipc
 from agy_pulse.sensors.cron import next_cron_time, parse_oneshot_time
 from agy_pulse.service import (
     install_service,
@@ -284,6 +286,118 @@ def _cmd_telegram_test(cfg: PulseConfig, message: str) -> int:
         store.close()
 
 
+def _cmd_android(cfg: PulseConfig, args: argparse.Namespace) -> int:
+    sub = args.android_cmd
+    if sub == "token-gen":
+        print(secrets.token_urlsafe(32))
+        return 0
+
+    as_json = bool(getattr(args, "as_json", False))
+    device_id = getattr(args, "device", None) or None
+    timeout = float(getattr(args, "timeout", None) or cfg.android.command_timeout_seconds)
+
+    try:
+        if sub == "devices":
+            res = call_android_ipc(cfg.android_socket_path, {"op": "devices"}, timeout=10.0)
+            if as_json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+                return 0 if res.get("ok") else 1
+            devs = res.get("devices") or []
+            if not devs:
+                print("연결된 안드로이드 기기가 없습니다.")
+                return 0
+            for d in devs:
+                ctx = d.get("context") or {}
+                batt = f"{ctx['battery_pct']}%" if "battery_pct" in ctx else "-"
+                net = ctx.get("network_type") or "-"
+                caps = ", ".join(d.get("capability_names") or []) or "-"
+                print(f"{d['device_id']}  {d['device_name']} ({d.get('model') or '-'})  batt={batt}  net={net}  caps=[{caps}]")
+            return 0
+
+        if sub == "capabilities":
+            req: dict[str, object] = {"op": "capabilities"}
+            if device_id:
+                req["device_id"] = device_id
+            res = call_android_ipc(cfg.android_socket_path, req, timeout=10.0)
+            if as_json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+                return 0 if res.get("ok") else 1
+            if not res.get("ok"):
+                print(f"Error ({res.get('error_code')}): {res.get('error')}", file=sys.stderr)
+                return 1
+            if "capabilities" in res:
+                print(f"Device: {res['device_id']}")
+                for c in res["capabilities"]:
+                    print(f"  - {c.get('name')} [{c.get('kind', 'action')}]: {c.get('description', '')}")
+            else:
+                for d in res.get("devices") or []:
+                    print(f"Device: {d['device_id']} ({d.get('device_name', '')})")
+                    for c in d.get("capabilities") or []:
+                        print(f"  - {c.get('name')} [{c.get('kind', 'action')}]: {c.get('description', '')}")
+            return 0
+
+        action = ""
+        params: dict[str, object] = {}
+        if sub == "status":
+            action = "device.status"
+        elif sub == "notifications":
+            action = "notifications.list"
+            if args.package:
+                params["package_name"] = args.package
+            if args.ongoing:
+                params["include_ongoing"] = True
+        elif sub == "reply":
+            action = "notification.reply"
+            params = {"key": args.key, "text": args.text}
+        elif sub == "dismiss":
+            action = "notification.dismiss"
+            params = {"key": args.key}
+        elif sub == "open":
+            action = "notification.open"
+            params = {"key": args.key}
+        elif sub == "call":
+            action = args.action
+            if args.params:
+                try:
+                    parsed = json.loads(args.params)
+                except json.JSONDecodeError as exc:
+                    print(f"Invalid --params JSON: {exc}", file=sys.stderr)
+                    return 2
+                if not isinstance(parsed, dict):
+                    print("--params must be a JSON object", file=sys.stderr)
+                    return 2
+                params = parsed
+
+        res = call_android_ipc(
+            cfg.android_socket_path,
+            {
+                "op": "command",
+                "device_id": device_id or "",
+                "action": action,
+                "params": params,
+                "timeout": timeout,
+            },
+            timeout=timeout + 5.0,
+        )
+    except AndroidCommandError as exc:
+        if as_json:
+            print(json.dumps({"ok": False, "error": str(exc), "error_code": exc.code}, ensure_ascii=False))
+        else:
+            print(f"Error ({exc.code}): {exc}", file=sys.stderr)
+        return 1
+
+    if as_json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if not res.get("ok"):
+        print(f"Command failed ({res.get('error_code') or 'ERROR'}): {res.get('error')}", file=sys.stderr)
+        return 1
+
+    print(json.dumps(res.get("data"), ensure_ascii=False, indent=2))
+    return 0
+
+
 def _cmd_service(cfg: PulseConfig, args: argparse.Namespace) -> int:
     sub = args.svc_cmd
     if sub == "install":
@@ -371,6 +485,56 @@ def build_parser() -> argparse.ArgumentParser:
     p_tg = sub.add_parser("telegram-test", help="Send a test message to configured Telegram chat")
     p_tg.add_argument("message", nargs="?", default="⚡ agy-pulse 텔레그램 연결 테스트")
 
+    p_and = sub.add_parser("android", help="Inspect connected Android devices and invoke device actions")
+    and_sub = p_and.add_subparsers(dest="android_cmd", required=True)
+
+    p_and_dev = and_sub.add_parser("devices", help="List connected Android companion devices")
+    p_and_dev.add_argument("--json", dest="as_json", action="store_true", help="Output raw JSON")
+
+    p_and_cap = and_sub.add_parser("capabilities", help="Show advertised tool/action capabilities")
+    p_and_cap.add_argument("--device", default="", help="Target device ID or name")
+    p_and_cap.add_argument("--json", dest="as_json", action="store_true", help="Output raw JSON")
+
+    p_and_st = and_sub.add_parser("status", help="Query live device status (battery, network, screen, listener)")
+    p_and_st.add_argument("--device", default="", help="Target device ID or name")
+    p_and_st.add_argument("--timeout", type=float, default=None)
+    p_and_st.add_argument("--json", dest="as_json", action="store_true", help="Output raw JSON")
+
+    p_and_not = and_sub.add_parser("notifications", help="List currently active notifications on device")
+    p_and_not.add_argument("--device", default="", help="Target device ID or name")
+    p_and_not.add_argument("--package", default="", help="Filter by package name")
+    p_and_not.add_argument("--ongoing", action="store_true", help="Include ongoing notifications")
+    p_and_not.add_argument("--timeout", type=float, default=None)
+    p_and_not.add_argument("--json", dest="as_json", action="store_true", help="Output raw JSON")
+
+    p_and_rep = and_sub.add_parser("reply", help="Reply inline to an active notification (requires approval)")
+    p_and_rep.add_argument("--key", required=True, help="Android notification key")
+    p_and_rep.add_argument("--text", required=True, help="Reply text")
+    p_and_rep.add_argument("--device", default="", help="Target device ID or name")
+    p_and_rep.add_argument("--timeout", type=float, default=None)
+    p_and_rep.add_argument("--json", dest="as_json", action="store_true", help="Output raw JSON")
+
+    p_and_dis = and_sub.add_parser("dismiss", help="Dismiss a clearable notification (requires approval)")
+    p_and_dis.add_argument("--key", required=True, help="Android notification key")
+    p_and_dis.add_argument("--device", default="", help="Target device ID or name")
+    p_and_dis.add_argument("--timeout", type=float, default=None)
+    p_and_dis.add_argument("--json", dest="as_json", action="store_true", help="Output raw JSON")
+
+    p_and_open = and_sub.add_parser("open", help="Open a notification's contentIntent on device (requires approval)")
+    p_and_open.add_argument("--key", required=True, help="Android notification key")
+    p_and_open.add_argument("--device", default="", help="Target device ID or name")
+    p_and_open.add_argument("--timeout", type=float, default=None)
+    p_and_open.add_argument("--json", dest="as_json", action="store_true", help="Output raw JSON")
+
+    p_and_call = and_sub.add_parser("call", help="Invoke any advertised Android action with JSON params (requires approval)")
+    p_and_call.add_argument("action", help="Action name (e.g. device.status, notification.reply, future custom actions)")
+    p_and_call.add_argument("--params", default="{}", help="JSON object of action parameters")
+    p_and_call.add_argument("--device", default="", help="Target device ID or name")
+    p_and_call.add_argument("--timeout", type=float, default=None)
+    p_and_call.add_argument("--json", dest="as_json", action="store_true", help="Output raw JSON")
+
+    and_sub.add_parser("token-gen", help="Generate a random secure Bearer token for PULSE_ANDROID_TOKEN")
+
     p_svc = sub.add_parser("service", help="Manage macOS launchd LaunchAgent")
     svc_sub = p_svc.add_subparsers(dest="svc_cmd", required=True)
     for act in ("install", "uninstall", "start", "stop", "restart", "status"):
@@ -403,6 +567,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_webhook_test(cfg, args.route, args.body)
     if args.command == "telegram-test":
         return _cmd_telegram_test(cfg, args.message)
+    if args.command == "android":
+        return _cmd_android(cfg, args)
     if args.command == "service":
         return _cmd_service(cfg, args)
     return 0

@@ -93,6 +93,7 @@ class PolicyConfig:
         default_factory=lambda: [
             r"^himalaya\s+(account\s+list|folder\s+list|envelope\s+(list|get)|message\s+read)\b",
             r"^agy-pulse\s+(status|schedule\s+list)\b",
+            r"^agy-pulse\s+android\s+(devices|status|notifications|capabilities)\b",
             r"^git\s+(status|diff|log|branch|show)\b",
             r"^(ls|pwd|date|whoami|wc|head|tail|stat)\b",
         ]
@@ -210,6 +211,37 @@ class ScheduleSensorConfig:
 
 
 @dataclass
+class AndroidSensorConfig:
+    enabled: bool = False
+    host: str = "127.0.0.1"
+    port: int = 8766
+    token_env: str = "PULSE_ANDROID_TOKEN"
+    require_auth: bool = True
+    max_frame_bytes: int = 1_048_576  # 1 MB
+    heartbeat_interval_seconds: float = 30.0
+    command_timeout_seconds: float = 20.0
+    default_device: str = ""
+    trust: str = "untrusted"  # untrusted | trusted
+    bypass_triage: bool = False
+    allow_packages: list[str] = field(default_factory=list)
+    ignore_packages: list[str] = field(
+        default_factory=lambda: [
+            "android",
+            "com.android.systemui",
+            "com.samsung.android.incallui",
+            "com.google.android.gms",
+        ]
+    )
+    vip_packages: list[str] = field(default_factory=list)
+    ignore_ongoing: bool = True
+    ignore_group_summary: bool = True
+    notify_removed: bool = False
+
+    def token(self) -> str:
+        return os.environ.get(self.token_env, "").strip()
+
+
+@dataclass
 class PulseConfig:
     home_dir: Path = field(default_factory=default_home_dir)
     workspace_dir: Path | None = None
@@ -221,6 +253,7 @@ class PulseConfig:
     calendar: CalendarSensorConfig = field(default_factory=CalendarSensorConfig)
     webhook: WebhookSensorConfig = field(default_factory=WebhookSensorConfig)
     schedule: ScheduleSensorConfig = field(default_factory=ScheduleSensorConfig)
+    android: AndroidSensorConfig = field(default_factory=AndroidSensorConfig)
 
     @property
     def resolved_workspace(self) -> Path:
@@ -241,6 +274,15 @@ class PulseConfig:
         digest = hashlib.sha256(str(self.home_dir).encode("utf-8")).hexdigest()[:10]
         uid = os.getuid() if hasattr(os, "getuid") else 0
         return Path(tempfile.gettempdir()) / f"agyp-{uid}-{digest}.sock"
+
+    @property
+    def android_socket_path(self) -> Path:
+        preferred = (self.home_dir / "run" / "android.sock").resolve()
+        if len(str(preferred).encode("utf-8")) <= 96:
+            return preferred
+        digest = hashlib.sha256(str(self.home_dir).encode("utf-8")).hexdigest()[:10]
+        uid = os.getuid() if hasattr(os, "getuid") else 0
+        return Path(tempfile.gettempdir()) / f"agyp-and-{uid}-{digest}.sock"
 
     @property
     def lock_path(self) -> Path:
@@ -319,6 +361,8 @@ def load_config(config_path: Path | None = None, home_dir: Path | None = None) -
                     cfg.webhook.routes[str(name)] = r
     if isinstance(raw.get("schedule"), dict):
         _merge_dataclass(cfg.schedule, raw["schedule"])
+    if isinstance(raw.get("android"), dict):
+        _merge_dataclass(cfg.android, raw["android"])
 
     return cfg
 
@@ -414,6 +458,24 @@ default_secret_env = "PULSE_WEBHOOK_SECRET"
 [schedule]
 enabled = true
 poll_interval_seconds = 5.0
+
+[android]
+enabled = false
+host = "127.0.0.1"              # Tailscale/LAN 직결 시 "0.0.0.0" 또는 Tailscale IP(예: "100.x.x.x") 지정
+port = 8766
+token_env = "PULSE_ANDROID_TOKEN"
+require_auth = true
+heartbeat_interval_seconds = 30.0
+command_timeout_seconds = 20.0
+# default_device = ""           # 다중 기기 연결 시 기본 대상 device_id
+trust = "untrusted"             # 외부 알림은 프롬프트 인젝션 방어를 위해 untrusted 권장
+bypass_triage = false
+allow_packages = []             # 비어 있으면 ignore_packages 외 모든 앱 허용
+ignore_packages = ["android", "com.android.systemui", "com.samsung.android.incallui", "com.google.android.gms"]
+vip_packages = []               # 예: ["com.kakao.talk", "com.Slack"] (높은 우선순위 지정)
+ignore_ongoing = true
+ignore_group_summary = true
+notify_removed = false
 """
 
 EXAMPLE_ENV = """# chmod 600 ~/.agy-pulse/.env
@@ -421,4 +483,5 @@ TELEGRAM_BOT_TOKEN=
 # PULSE_EMAIL_PASSWORD=
 # PULSE_CALDAV_PASSWORD=
 # PULSE_WEBHOOK_SECRET=
+# PULSE_ANDROID_TOKEN=
 """

@@ -17,6 +17,7 @@ from agy_pulse.hook_server import HookServer
 from agy_pulse.pipe_factory import create_pipe_worker
 from agy_pulse.policy import PolicyEngine
 from agy_pulse.router import EventRouter
+from agy_pulse.sensors.android import AndroidCommandError, AndroidSensor
 from agy_pulse.sensors.calendar import CalendarSensor
 from agy_pulse.sensors.email import EmailSensor
 from agy_pulse.sensors.schedule import ScheduleSensor
@@ -40,6 +41,7 @@ HELP_TEXT = """🤖 agy-pulse 원격 제어 명령
 • /triage [on|off] — 경량 트리아지 파이프 켜기/끄기
 • /schedule — 등록된 예약 작업 목록
 • /digest — 누적된 다이제스트 브리핑 즉시 실행
+• /android [status|notifs] — 연결된 안드로이드 기기·상태·활성 알림 조회
 • /cancel — 현재 실행 중인 메인 턴 강제 중단
 • /help — 도움말"""
 
@@ -92,11 +94,13 @@ class PulseDaemon:
             triage_pipe=self.triage_pipe,
         )
 
+        self.android_sensor = AndroidSensor(cfg.android, self.store, socket_path=cfg.android_socket_path)
         self.sensors = [
             ScheduleSensor(cfg.schedule, self.store),
             EmailSensor(cfg.email, self.store),
             CalendarSensor(cfg.calendar, self.store, timezone_name=cfg.router.timezone),
             WebhookSensor(cfg.webhook),
+            self.android_sensor,
         ]
 
     def _build_pipe(self, lane: str, *, backend_override: str | None = None) -> BasePipeWorker:
@@ -267,12 +271,71 @@ class PulseDaemon:
             asyncio.create_task(self.router.run_digest_briefing(reply_chat_id=chat_id))
             return f"📰 다이제스트 {count}건을 정리해 브리핑을 생성합니다…"
 
+        if cmd == "/android":
+            return await self._handle_android_telegram_command(arg)
+
         if cmd == "/cancel":
             await self.main_pipe.cancel_active_turn()
             return "⏹ 현재 메인 파이프 턴을 중단했습니다. 다음 메시지에서 기존 대화를 이어갑니다."
 
         # Unknown slash command -> let agy handle it normally if desired
         return None
+
+    async def _handle_android_telegram_command(self, arg: str) -> str:
+        if not self.cfg.android.enabled:
+            return "📱 안드로이드 센서가 비활성화되어 있습니다 (`[android] enabled = true` 필요)."
+        parts = arg.strip().split()
+        sub = parts[0].lower() if parts else ""
+        device_id = parts[1] if len(parts) > 1 else None
+
+        if not sub or sub == "devices":
+            devs = self.android_sensor.connected_devices_summary()
+            if not devs:
+                return f"📱 연결된 안드로이드 기기가 없습니다 (대기: ws://{self.cfg.android.host}:{self.android_sensor.bound_port}/ws)."
+            lines = [f"📱 연결된 안드로이드 기기 ({len(devs)})"]
+            for d in devs:
+                ctx = d.get("context") or {}
+                batt = f"배터리 {ctx['battery_pct']}%" if "battery_pct" in ctx else "컨텍스트 대기"
+                net = ctx.get("network_type") or "-"
+                caps = len(d.get("capabilities") or [])
+                lines.append(f"• {d['device_name']} (`{d['device_id']}`) — {batt} | {net} | 행동 {caps}개")
+            return "\n".join(lines)
+
+        if sub == "status":
+            try:
+                res = await self.android_sensor.send_command("device.status", {}, device_id=device_id)
+            except AndroidCommandError as exc:
+                return f"📱 조회 실패: {exc}"
+            if not res.get("ok"):
+                return f"📱 기기 오류: {res.get('error') or res.get('error_code')}"
+            data = res.get("data") or {}
+            return (
+                f"📱 {res['device_name']} 실시간 상태\n"
+                f"• 배터리: {data.get('battery_pct', '?')}% ({'충전 중' if data.get('is_charging') else '배터리'})\n"
+                f"• 네트워크: {data.get('network_type', '?')} | 화면: {'ON' if data.get('screen_on') else 'OFF'} | 벨소리: {data.get('ringer_mode', '?')}\n"
+                f"• 알림 리스너: {'연결됨' if data.get('notification_listener_connected') else '미연결'} | 원격 행동: {'허용' if data.get('actions_enabled') else '읽기 전용'}"
+            )
+
+        if sub in ("notifs", "notifications"):
+            try:
+                res = await self.android_sensor.send_command("notifications.list", {}, device_id=device_id)
+            except AndroidCommandError as exc:
+                return f"📱 조회 실패: {exc}"
+            if not res.get("ok"):
+                return f"📱 기기 오류: {res.get('error') or res.get('error_code')}"
+            items = (res.get("data") or {}).get("notifications") or []
+            if not items:
+                return f"📱 {res['device_name']}: 현재 활성 알림이 없습니다."
+            lines = [f"📱 {res['device_name']} 활성 알림 ({len(items)}건)"]
+            for it in items[:12]:
+                app = it.get("app_name") or it.get("package_name") or "?"
+                title = it.get("title") or ""
+                text = (it.get("text") or "").replace("\n", " ")[:70]
+                reply = " ↩️" if it.get("can_reply") else ""
+                lines.append(f"• [{app}]{reply} {title}: {text}")
+            return "\n".join(lines)
+
+        return "사용법: `/android`, `/android status [device_id]`, `/android notifs [device_id]`"
 
     async def _bg_rotate(self, chat_id: str) -> None:
         await self.router.flush_and_rotate_main()
@@ -298,6 +361,13 @@ class PulseDaemon:
                 f"• Triage 파이프: {'ON' if self.router.triage_enabled else 'OFF'} ({ts['backend']}/{ts['model']}, turns={ts['turns_in_session']})"
             )
         lines.append(f"• 대기 큐: {self._queue.qsize()} | 승인 대기: {pending} | 다이제스트 버퍼: {digests} | 활성 예약: {scheds}")
+        if self.cfg.android.enabled:
+            devs = self.android_sensor.connected_devices_summary()
+            if devs:
+                names = ", ".join(d["device_name"] for d in devs)
+                lines.append(f"• Android 브리지: 연결 {len(devs)}대 ({names})")
+            else:
+                lines.append(f"• Android 브리지: 대기 중 ({self.cfg.android.host}:{self.android_sensor.bound_port})")
         return "\n".join(lines)
 
     async def _consumer_loop(self) -> None:

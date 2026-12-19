@@ -1,0 +1,248 @@
+# agy-pulse Android Bridge Protocol (v1)
+
+`agy-pulse`와 안드로이드 동반 앱(`agy-pulse Companion`) 사이의 양방향 통신 프로토콜 명세입니다.
+
+- **전송 계층**: 단일 영구 WebSocket 연결 (`GET /ws`, RFC 6455) + 동일 포트 HTTP 헬스체크 (`GET /healthz`)
+- **인증**: HTTP Upgrade 요청 헤더 `Authorization: Bearer <token>` 또는 `X-Android-Token: <token>` (`PULSE_ANDROID_TOKEN`, 상수시간 비교)
+- **네트워크**: Tailscale / 사설 LAN 직결(`ws://`) 및 리버스 프록시/Tailscale Serve(`wss://`) 모두 지원
+- **인코딩**: UTF-8 JSON 텍스트 프레임, 모든 메시지에 `"v": 1`과 `"type"` 포함
+- **확장성**: 디바이스가 연결 직후 `hello` 프레임으로 지원하는 센서(`sensors`)와 도구/행동(`capabilities`) 목록을 광고하고, 데몬은 동일한 WebSocket 연결로 `command` 프레임을 내려보내 `command_result`를 수신합니다.
+
+---
+
+## 1. HTTP 엔드포인트
+
+| 경로 | 메서드 | 인증 | 설명 |
+|---|---|---|---|
+| `/healthz` | `GET` | 불필요 | 데몬 상태, 프로토콜 버전, 연결된 기기 수 반환 |
+| `/ws` | `GET` (Upgrade: websocket) | 필수 (`require_auth = true`) | 안드로이드 기기 양방향 WebSocket 채널 |
+
+---
+
+## 2. 메시지 타입 요약
+
+| 방향 | `type` | 용도 |
+|---|---|---|
+| Android → Daemon | `hello` | 기기 정보·센서·지원 행동(capability) 광고 |
+| Daemon → Android | `hello_ack` | 세션 ID 및 하트비트 간격 응답 |
+| Android → Daemon | `event` | 알림·배터리 경보 등 라우터로 전달할 센서 이벤트 (오프라인 큐 대상) |
+| Daemon → Android | `event_ack` | 이벤트 수신 확인 (Android Room 큐에서 제거 트리거) |
+| Android → Daemon | `context` | 배터리·화면·네트워크 등 수동 컨텍스트 스냅샷 갱신 (LLM 미호출) |
+| Daemon → Android | `command` | 도구/행동 지시 (`device.status`, `notifications.list`, `notification.reply`, …) |
+| Android → Daemon | `command_result` | `command` 실행 결과 또는 표준 에러 코드 응답 |
+| 양방향 | `ping` / `pong` | 애플리케이션 레벨 연결 유지 (RFC 6455 Ping/Pong 프레임 병행) |
+
+---
+
+## 3. 프레임 상세 스키마
+
+### 3.1 `hello` (Android → Daemon)
+
+```json
+{
+  "v": 1,
+  "type": "hello",
+  "device_id": "s25u-7f3a1c2b",
+  "device_name": "Galaxy S25 Ultra",
+  "model": "SM-S938N",
+  "android_version": "15",
+  "sdk_int": 35,
+  "app_version": "0.1.0",
+  "sensors": ["notification", "device_state"],
+  "capabilities": [
+    {
+      "name": "device.status",
+      "kind": "read",
+      "description": "Read battery, charging, network, screen, ringer, and listener state",
+      "params_schema": {}
+    },
+    {
+      "name": "notifications.list",
+      "kind": "read",
+      "description": "List currently active notifications on the device",
+      "params_schema": {
+        "package_name": "string?",
+        "include_ongoing": "boolean?"
+      }
+    },
+    {
+      "name": "notification.reply",
+      "kind": "action",
+      "description": "Reply inline to an active notification with RemoteInput",
+      "params_schema": {
+        "key": "string",
+        "text": "string"
+      }
+    },
+    {
+      "name": "notification.dismiss",
+      "kind": "action",
+      "description": "Dismiss a clearable notification by key",
+      "params_schema": {
+        "key": "string"
+      }
+    },
+    {
+      "name": "notification.open",
+      "kind": "action",
+      "description": "Open a notification's contentIntent",
+      "params_schema": {
+        "key": "string"
+      }
+    }
+  ]
+}
+```
+
+### 3.2 `hello_ack` (Daemon → Android)
+
+```json
+{
+  "v": 1,
+  "type": "hello_ack",
+  "server": "agy-pulse",
+  "server_version": "0.1.0",
+  "protocol_version": 1,
+  "session_id": "asess_a1b2c3d4",
+  "heartbeat_interval_sec": 30
+}
+```
+
+### 3.3 `event` (Android → Daemon) & `event_ack` (Daemon → Android)
+
+```json
+{
+  "v": 1,
+  "type": "event",
+  "event_id": "evt_1797660000_ab12",
+  "device_id": "s25u-7f3a1c2b",
+  "timestamp_ms": 1797660000000,
+  "kind": "notification.posted",
+  "dedupe_key": "notif:com.kakao.talk:9d8a7b6c",
+  "priority": "normal",
+  "data": {
+    "key": "0|com.kakao.talk|1234|null|10234",
+    "package_name": "com.kakao.talk",
+    "app_name": "카카오톡",
+    "channel_id": "chat_msg",
+    "category": "msg",
+    "title": "홍길동",
+    "text": "오늘 7시에 저녁 어때요?",
+    "big_text": "",
+    "sub_text": "개발팀 단톡방",
+    "conversation_title": "개발팀 단톡방",
+    "messages": [
+      {
+        "sender": "홍길동",
+        "text": "오늘 7시에 저녁 어때요?",
+        "timestamp_ms": 1797660000000
+      }
+    ],
+    "post_time_ms": 1797660000000,
+    "is_ongoing": false,
+    "is_clearable": true,
+    "is_group_summary": false,
+    "can_reply": true,
+    "reply_action_title": "답장",
+    "actions": ["답장", "읽음 표시"]
+  }
+}
+```
+
+`event_ack`:
+
+```json
+{
+  "v": 1,
+  "type": "event_ack",
+  "event_id": "evt_1797660000_ab12",
+  "status": "accepted"
+}
+```
+
+`status` 값: `accepted` | `filtered` | `duplicate` | `rejected`
+
+### 3.4 `context` (Android → Daemon)
+
+LLM 트리아지나 메인 파이프를 깨우지 않고 데몬의 최신 기기 스냅샷만 조용히 갱신합니다.
+
+```json
+{
+  "v": 1,
+  "type": "context",
+  "device_id": "s25u-7f3a1c2b",
+  "timestamp_ms": 1797660000000,
+  "data": {
+    "battery_pct": 84,
+    "is_charging": false,
+    "charge_source": "none",
+    "network_type": "wifi",
+    "screen_on": true,
+    "device_locked": false,
+    "ringer_mode": "vibrate",
+    "notification_listener_connected": true,
+    "actions_enabled": true,
+    "active_notification_count": 6
+  }
+}
+```
+
+### 3.5 `command` (Daemon → Android) & `command_result` (Android → Daemon)
+
+```json
+{
+  "v": 1,
+  "type": "command",
+  "command_id": "cmd_8f9a0b1c",
+  "action": "notification.reply",
+  "params": {
+    "key": "0|com.kakao.talk|1234|null|10234",
+    "text": "좋아요! 7시에 봬요."
+  },
+  "timeout_ms": 15000
+}
+```
+
+```json
+{
+  "v": 1,
+  "type": "command_result",
+  "command_id": "cmd_8f9a0b1c",
+  "ok": true,
+  "data": {
+    "key": "0|com.kakao.talk|1234|null|10234",
+    "replied": true
+  },
+  "error": null,
+  "error_code": null
+}
+```
+
+표준 `error_code`:
+- `UNKNOWN_ACTION`: 등록되지 않은 행동 이름
+- `ACTION_DISABLED`: 앱 설정에서 원격 행동(쓰기 액션)이 비활성화됨
+- `PERMISSION_DENIED`: 알림 접근 권한 등 안드로이드 시스템 권한 미부여
+- `NOT_FOUND`: 대상 알림 키 또는 리소스가 현재 활성 상태가 아님
+- `INVALID_PARAMS`: 필수 파라미터 누락 또는 형식 오류
+- `EXECUTION_FAILED`: 실행 중 안드로이드 API 예외 발생
+
+---
+
+## 4. 보안 모델 (이중 방어)
+
+1. **전송 인증**: `PULSE_ANDROID_TOKEN` Bearer 토큰 필수 (`require_auth = true` 기본값, 토큰 미설정 시 fail-closed).
+2. **프롬프트 인젝션 격리**: 알림 이벤트는 기본적으로 `trust = "untrusted"`로 라우팅되어 트리아지 파이프(도구 완전 차단)를 먼저 거칩니다.
+3. **데몬 측 `PreToolUse` 정책 게이트**:
+   - 읽기 전용 조회(`agy-pulse android devices|status|notifications|capabilities`): 자동 허용
+   - 쓰기/행동 명령(`agy-pulse android reply|dismiss|open|call`): 하이브리드 정책에 따라 **텔레그램 인라인 승인(`✅ 승인` / `❌ 거절`)** 필수, `/stop` 킬 스위치 활성 시 즉시 차단
+4. **기기 측 안전 스위치**: 안드로이드 앱 설정의 **"원격 행동 허용"** 토글이 꺼져 있으면 읽기 전용 명령(`device.status`, `notifications.list`)만 허용하고 모든 `action` 종류 명령은 `ACTION_DISABLED`로 거절합니다.
+
+---
+
+## 5. 향후 행동/도구 확장 가이드
+
+새 안드로이드 도구(예: `app.launch`, `clipboard.read`, `clipboard.write`, `intent.send`, `media.control`, `accessibility.tap`, `audio.volume`, `location.get`)를 추가할 때 프로토콜을 바꿀 필요는 없습니다.
+
+1. Android 측 `ActionRegistry`에 `ActionHandler` 구현체 1개를 등록하고 `ActionCapability(name, kind, description, paramsSchema)`를 선언합니다.
+2. 기기가 연결될 때 `hello.capabilities`에 자동 포함되어 데몬에 광고됩니다.
+3. 데몬/에이전트는 `agy-pulse android capabilities`로 사용 가능한 행동 목록을 발견하고 `agy-pulse android call <action> --params '{...}'`로 호출합니다.
