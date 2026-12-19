@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -43,6 +44,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -78,28 +80,56 @@ fun AppFilterScreen(
     onUpdateSettings: ((BridgeSettings) -> BridgeSettings) -> Unit,
 ) {
     val c = PulseThemeColors
-    var query by remember { mutableStateOf("") }
-    var showSystemApps by remember { mutableStateOf(false) }
-    var onlyOverrides by remember { mutableStateOf(false) }
-    var showFilterOptions by remember { mutableStateOf(false) }
+    var query by rememberSaveable { mutableStateOf("") }
+    var showSystemApps by rememberSaveable { mutableStateOf(false) }
+    var onlySelected by rememberSaveable { mutableStateOf(false) }
+    var onlyBlocked by rememberSaveable { mutableStateOf(false) }
+    var onlyOverrides by rememberSaveable { mutableStateOf(false) }
+    var showFilterOptions by rememberSaveable { mutableStateOf(false) }
     var selectedApp by remember { mutableStateOf<InstalledAppInfo?>(null) }
 
     val overrideCount = settings.customOverrideAppCount()
 
-    val filtered = remember(installedApps, query, showSystemApps, onlyOverrides, settings.filteredPackages, settings.perAppActionPolicies) {
+    val basePool = remember(installedApps, showSystemApps, settings.filteredPackages, settings.perAppActionPolicies) {
+        installedApps.filter { app ->
+            val hasOverride = settings.hasCustomAppOverrides(app.packageName)
+            showSystemApps || !app.isSystemApp || hasOverride || app.packageName in settings.filteredPackages
+        }
+    }
+
+    val selectedCount = remember(basePool, settings.filterMode, settings.filteredPackages) {
+        basePool.count { settings.shouldForwardPackage(it.packageName) }
+    }
+    val blockedCount = basePool.size - selectedCount
+
+    val filtered = remember(
+        basePool,
+        query,
+        onlySelected,
+        onlyBlocked,
+        onlyOverrides,
+        settings.filterMode,
+        settings.filteredPackages,
+        settings.perAppActionPolicies,
+    ) {
         val q = query.trim().lowercase()
-        installedApps
+        basePool
             .filter { app ->
+                val forwarding = settings.shouldForwardPackage(app.packageName)
                 val hasOverride = settings.hasCustomAppOverrides(app.packageName)
-                val includeSys = showSystemApps || !app.isSystemApp || hasOverride || app.packageName in settings.filteredPackages
+                val matchesSelected = !onlySelected || forwarding
+                val matchesBlocked = !onlyBlocked || !forwarding
                 val matchesOverride = !onlyOverrides || hasOverride
                 val matchesQuery = q.isEmpty() ||
                     app.label.lowercase().contains(q) ||
                     app.packageName.lowercase().contains(q)
-                includeSys && matchesOverride && matchesQuery
+                matchesSelected && matchesBlocked && matchesOverride && matchesQuery
             }
             .sortedWith(
                 compareByDescending<InstalledAppInfo> { settings.hasCustomAppOverrides(it.packageName) }
+                    .thenByDescending {
+                        settings.filterMode == PackageFilterMode.ALLOWLIST && settings.shouldForwardPackage(it.packageName)
+                    }
                     .thenBy { it.isSystemApp }
                     .thenBy { it.label.lowercase() },
             )
@@ -279,28 +309,48 @@ fun AppFilterScreen(
 
         Spacer(Modifier.height(10.dp))
 
-        // Filter Chips Row
-        Row(
+        // Filter Chips Row (horizontally scrollable)
+        LazyRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            SelectablePill(
-                label = "전체 (${filtered.size})",
-                selected = !onlyOverrides,
-                onClick = { onlyOverrides = false },
-            )
-            SelectablePill(
-                label = "행동 예외 ($overrideCount)",
-                selected = onlyOverrides,
-                onClick = { onlyOverrides = true },
-            )
-            Spacer(Modifier.weight(1f))
-            SelectablePill(
-                label = "시스템 앱",
-                selected = showSystemApps,
-                onClick = { showSystemApps = !showSystemApps },
-            )
+            item {
+                SelectablePill(
+                    label = "선택 앱만 ($selectedCount)",
+                    selected = onlySelected,
+                    onClick = {
+                        onlySelected = !onlySelected
+                        if (onlySelected) onlyBlocked = false
+                    },
+                )
+            }
+            if (settings.filterMode == PackageFilterMode.BLOCKLIST && blockedCount > 0) {
+                item {
+                    SelectablePill(
+                        label = "차단됨 ($blockedCount)",
+                        selected = onlyBlocked,
+                        onClick = {
+                            onlyBlocked = !onlyBlocked
+                            if (onlyBlocked) onlySelected = false
+                        },
+                    )
+                }
+            }
+            item {
+                SelectablePill(
+                    label = "행동 예외 ($overrideCount)",
+                    selected = onlyOverrides,
+                    onClick = { onlyOverrides = !onlyOverrides },
+                )
+            }
+            item {
+                SelectablePill(
+                    label = "시스템 앱",
+                    selected = showSystemApps,
+                    onClick = { showSystemApps = !showSystemApps },
+                )
+            }
         }
 
         Spacer(Modifier.height(10.dp))
@@ -315,11 +365,42 @@ fun AppFilterScreen(
         }
 
         // Installed Apps List
-        LazyColumn(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-            contentPadding = PaddingValues(bottom = 14.dp),
-        ) {
+        if (filtered.isEmpty() && !loadingApps) {
+            PulseCard(contentPadding = 18.dp) {
+                Text(
+                    text = "조건에 맞는 앱이 없습니다",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = c.textPrimary,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "필터를 해제하거나 검색어를 지워 전체 앱 목록을 확인하세요.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = c.textSecondary,
+                )
+                if (onlySelected || onlyBlocked || onlyOverrides || query.isNotBlank()) {
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedButton(
+                        onClick = {
+                            onlySelected = false
+                            onlyBlocked = false
+                            onlyOverrides = false
+                            query = ""
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, c.borderStrong),
+                    ) {
+                        Text("필터 초기화", color = c.textPrimary)
+                    }
+                }
+            }
+            Spacer(Modifier.weight(1f))
+        } else {
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(bottom = 14.dp),
+            ) {
             items(filtered, key = { it.packageName }) { app ->
                 val forwardingEnabled = settings.shouldForwardPackage(app.packageName)
                 val overrides = settings.perAppActionPolicies[app.packageName].orEmpty()
@@ -383,6 +464,7 @@ fun AppFilterScreen(
                     }
                 }
             }
+        }
         }
     }
 
