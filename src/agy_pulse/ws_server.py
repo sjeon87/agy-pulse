@@ -12,7 +12,7 @@ import struct
 from typing import Any
 from urllib.parse import urlparse
 
-_WS_GUID = "258EAFA5-E914-47CE-95CA-C5AB0DC85B11"
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 OP_CONT = 0x0
 OP_TEXT = 0x1

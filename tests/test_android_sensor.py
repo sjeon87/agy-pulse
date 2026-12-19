@@ -22,7 +22,7 @@ from agy_pulse.sensors.android import (
 )
 from agy_pulse.store import PulseStore
 from agy_pulse.types import ActiveTurnContext, Event, Priority, TrustLevel
-from agy_pulse.ws_server import OP_CONT, OP_TEXT, WebSocketError, connect_websocket, encode_ws_frame
+from agy_pulse.ws_server import OP_CONT, OP_TEXT, WebSocketError, compute_ws_accept, connect_websocket, encode_ws_frame
 
 
 def _hello_payload(device_id: str = "s25u-1", device_name: str = "Galaxy S25 Ultra") -> dict:
@@ -43,6 +43,11 @@ def _hello_payload(device_id: str = "s25u-1", device_name: str = "Galaxy S25 Ult
             {"name": "notification.dismiss", "kind": "action", "description": "Dismiss notification", "params_schema": {"key": "string"}},
         ],
     }
+
+
+def test_rfc6455_accept_key_vector() -> None:
+    # Official RFC 6455 Section 1.3 test vector
+    assert compute_ws_accept("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
 
 
 def test_android_sensor_ws_events_filter_dedupe_and_context(tmp_path: Path, monkeypatch) -> None:
