@@ -10,8 +10,15 @@ import android.os.PowerManager
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -21,24 +28,26 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.CloudDone
-import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.CloudQueue
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Warning
-import androidx.compose.material3.AssistChip
+import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Switch
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -48,7 +57,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationManagerCompat
@@ -58,9 +72,17 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.agypulse.companion.bridge.BridgeRuntimeState
 import com.agypulse.companion.bridge.ConnectionStatus
+import com.agypulse.companion.data.ActionPermissionKeys
 import com.agypulse.companion.data.BridgeSettings
 import com.agypulse.companion.protocol.CapabilitySpec
 import com.agypulse.companion.protocol.DeviceContextSnapshot
+import com.agypulse.companion.ui.components.GlobalActionToggleRow
+import com.agypulse.companion.ui.components.LiveStatusDot
+import com.agypulse.companion.ui.components.PulseBadge
+import com.agypulse.companion.ui.components.PulseCard
+import com.agypulse.companion.ui.components.PulseSectionHeader
+import com.agypulse.companion.ui.components.PulseSwitch
+import com.agypulse.companion.ui.theme.PulseThemeColors
 
 @Composable
 fun DashboardScreen(
@@ -74,13 +96,17 @@ fun DashboardScreen(
     onFlushQueue: () -> Unit,
     onSendTestEvent: () -> Unit,
     onRefreshContext: () -> Unit,
+    onToggleGlobalAction: (String, Boolean) -> Unit,
+    onOpenAppPermissions: () -> Unit,
 ) {
+    val c = PulseThemeColors
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var notifAccessGranted by remember { mutableStateOf(isNotificationListenerEnabled(context)) }
     var postNotifGranted by remember { mutableStateOf(isPostNotificationsGranted(context)) }
     var batteryOptIgnored by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
+    var expandPermissions by remember { mutableStateOf(false) }
 
     val postNotifLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -101,221 +127,345 @@ fun DashboardScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    val allPermsReady = notifAccessGranted && postNotifGranted && batteryOptIgnored
+    val overrideCount = settings.customOverrideAppCount()
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .background(c.bg),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        item { Spacer(Modifier.height(4.dp)) }
+        // Header
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column {
+                    Text(
+                        text = "대시보드",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = c.textPrimary,
+                    )
+                    Text(
+                        text = settings.deviceName.ifBlank { settings.deviceId },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = c.textMuted,
+                    )
+                }
+                PulseBadge(
+                    text = if (bridgeState.listenerConnected) "알림 센서 활성" else "리스너 대기",
+                    textColor = if (bridgeState.listenerConnected) c.emerald else c.amber,
+                    bgColor = if (bridgeState.listenerConnected) c.emeraldSoft else c.amberSoft,
+                    borderColor = if (bridgeState.listenerConnected) c.emeraldBorder else c.amberBorder,
+                )
+            }
+        }
 
-        // 1. Connection Hero Card
+        // 1. Hero Connection Card
         item {
             val isConnected = bridgeState.status == ConnectionStatus.CONNECTED
-            val containerColor = when (bridgeState.status) {
-                ConnectionStatus.CONNECTED -> MaterialTheme.colorScheme.secondaryContainer
-                ConnectionStatus.ERROR -> MaterialTheme.colorScheme.errorContainer
-                else -> MaterialTheme.colorScheme.surfaceVariant
+            val heroGradient = when (bridgeState.status) {
+                ConnectionStatus.CONNECTED -> listOf(c.emeraldSoft, c.surface)
+                ConnectionStatus.ERROR -> listOf(c.crimsonSoft, c.surface)
+                ConnectionStatus.CONNECTING, ConnectionStatus.RECONNECTING -> listOf(c.amberSoft, c.surface)
+                ConnectionStatus.STOPPED -> listOf(c.surfaceElevated, c.surface)
             }
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = containerColor),
+            val heroBorder = when (bridgeState.status) {
+                ConnectionStatus.CONNECTED -> c.emeraldBorder
+                ConnectionStatus.ERROR -> c.crimsonBorder
+                ConnectionStatus.CONNECTING, ConnectionStatus.RECONNECTING -> c.amberBorder
+                ConnectionStatus.STOPPED -> c.border
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(Brush.verticalGradient(heroGradient))
+                    .border(1.dp, heroBorder, RoundedCornerShape(22.dp))
+                    .padding(18.dp),
             ) {
-                Column(modifier = Modifier.padding(16.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = if (isConnected) Icons.Default.CloudDone else Icons.Default.CloudOff,
-                                contentDescription = null,
-                                modifier = Modifier.size(28.dp),
-                            )
-                            Spacer(Modifier.width(12.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                            LiveStatusDot(bridgeState.status, size = 10.dp)
+                            Spacer(Modifier.width(10.dp))
                             Column {
                                 Text(
                                     text = when (bridgeState.status) {
                                         ConnectionStatus.CONNECTED -> "agy-pulse 연결됨"
-                                        ConnectionStatus.CONNECTING -> "연결 중…"
+                                        ConnectionStatus.CONNECTING -> "데몬 연결 중…"
                                         ConnectionStatus.RECONNECTING -> "재연결 대기 (#${bridgeState.reconnectAttempt})"
                                         ConnectionStatus.ERROR -> "연결 오류"
-                                        ConnectionStatus.STOPPED -> "브리지 중지됨"
+                                        ConnectionStatus.STOPPED -> "브리지 꺼짐"
                                     },
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold,
+                                    style = MaterialTheme.typography.titleLarge,
+                                    color = c.textPrimary,
                                 )
                                 Text(
-                                    text = settings.normalizedWebSocketUrl().ifBlank { "서버 URL 미설정" },
-                                    style = MaterialTheme.typography.bodySmall,
+                                    text = settings.normalizedWebSocketUrl().ifBlank { "설정에서 서버 URL 입력" },
+                                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                                    color = c.textSecondary,
                                 )
                             }
                         }
-                        Switch(
+                        PulseSwitch(
                             checked = settings.bridgeEnabled,
                             onCheckedChange = onToggleBridge,
+                            accentColor = c.emerald,
                         )
                     }
 
                     if (bridgeState.sessionId.isNotBlank()) {
-                        Spacer(Modifier.height(8.dp))
                         Text(
-                            text = "세션: ${bridgeState.sessionId}  |  기기 ID: ${settings.deviceId}",
-                            style = MaterialTheme.typography.labelMedium,
+                            text = "세션 ${bridgeState.sessionId} · ID ${settings.deviceId}",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            color = c.textMuted,
                         )
                     }
                     if (bridgeState.lastError.isNotBlank() && !isConnected) {
-                        Spacer(Modifier.height(6.dp))
                         Text(
                             text = bridgeState.lastError,
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
+                            color = c.crimson,
                         )
                     }
 
-                    Spacer(Modifier.height(12.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilledTonalButton(onClick = onReconnect) {
-                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("재연결")
-                        }
-                        OutlinedButton(onClick = onSendTestEvent) {
-                            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("테스트 알림 전송")
-                        }
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        HeroActionPill(
+                            icon = Icons.Default.Refresh,
+                            label = "재연결",
+                            onClick = onReconnect,
+                            modifier = Modifier.weight(1f),
+                        )
+                        HeroActionPill(
+                            icon = Icons.AutoMirrored.Filled.Send,
+                            label = "테스트 알림",
+                            onClick = onSendTestEvent,
+                            modifier = Modifier.weight(1f),
+                        )
                     }
                 }
             }
         }
 
-        // 2. Permissions Checklist
+        // 2. Compact 3-Column Live Telemetry
         item {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = "필수 권한 점검",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-
-                    PermissionRow(
-                        title = "알림 접근 권한 (NotificationListener)",
-                        subtitle = if (notifAccessGranted) {
-                            if (bridgeState.listenerConnected) "권한 허용 및 리스너 연결됨" else "권한 허용됨 (바인딩 대기)"
-                        } else {
-                            "알림 수집 및 빠른 답장에 필수"
-                        },
-                        granted = notifAccessGranted,
-                        actionLabel = "권한 설정",
-                        onAction = {
-                            context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                        },
-                    )
-
-                    HorizontalDivider()
-
-                    PermissionRow(
-                        title = "포그라운드 알림 표시 (Android 13+)",
-                        subtitle = if (postNotifGranted) "허용됨" else "상시 브리지 상태 알림 표시에 필요",
-                        granted = postNotifGranted,
-                        actionLabel = "허용",
-                        onAction = {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                postNotifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                            }
-                        },
-                    )
-
-                    HorizontalDivider()
-
-                    PermissionRow(
-                        title = "배터리 최적화 제외 (백그라운드 유지)",
-                        subtitle = if (batteryOptIgnored) "제외됨 (절전 시 연결 유지)" else "삼성/안드로이드 절전으로 연결이 끊길 수 있음",
-                        granted = batteryOptIgnored,
-                        actionLabel = "제외 설정",
-                        onAction = {
-                            val intent = Intent(
-                                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                                Uri.parse("package:${context.packageName}"),
-                            )
-                            runCatching { context.startActivity(intent) }.onFailure {
-                                context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                            }
-                        },
-                    )
-                }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                TelemetryTile(
+                    icon = Icons.Default.BatteryChargingFull,
+                    label = if (deviceContext.isCharging) "충전 중" else "배터리",
+                    value = if (deviceContext.batteryPct >= 0) "${deviceContext.batteryPct}%" else "-",
+                    tint = if (deviceContext.batteryPct in 1..20 && !deviceContext.isCharging) c.crimson else c.emerald,
+                    modifier = Modifier.weight(1f),
+                )
+                TelemetryTile(
+                    icon = Icons.Default.Wifi,
+                    label = "네트워크",
+                    value = deviceContext.networkType.replace("+vpn", " VPN"),
+                    tint = c.accent,
+                    modifier = Modifier.weight(1f),
+                )
+                TelemetryTile(
+                    icon = Icons.Default.CloudQueue,
+                    label = if (queuedCount > 0) "전송 대기" else "활성 알림",
+                    value = if (queuedCount > 0) "${queuedCount}건" else "${deviceContext.activeNotificationCount}건",
+                    tint = if (queuedCount > 0) c.amber else c.textSecondary,
+                    onClick = if (queuedCount > 0) onFlushQueue else null,
+                    modifier = Modifier.weight(1f),
+                )
             }
         }
 
-        // 3. Device Context & Offline Queue
+        // 3. Smart Permissions Card (compact when all granted)
         item {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.BatteryChargingFull, contentDescription = null)
-                            Spacer(Modifier.width(8.dp))
+            PulseCard(
+                containerColor = if (allPermsReady) c.emeraldSoft else c.amberSoft,
+                borderColor = if (allPermsReady) c.emeraldBorder else c.amberBorder,
+                cornerRadius = 18.dp,
+                contentPadding = 14.dp,
+                onClick = if (allPermsReady) {
+                    { expandPermissions = !expandPermissions }
+                } else {
+                    null
+                },
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = if (allPermsReady) Icons.Default.CheckCircle else Icons.Default.Warning,
+                            contentDescription = null,
+                            tint = if (allPermsReady) c.emerald else c.amber,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Column {
                             Text(
-                                text = "기기 상태 & 오프라인 큐",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
+                                text = if (allPermsReady) "모든 시스템 권한 준비 완료" else "필수 권한 설정 필요",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = c.textPrimary,
+                            )
+                            Text(
+                                text = if (allPermsReady) {
+                                    "알림 접근 · 포그라운드 알림 · 배터리 최적화 제외"
+                                } else {
+                                    "상시 알림 전달과 백그라운드 유지에 필요합니다"
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = c.textSecondary,
                             )
                         }
-                        if (queuedCount > 0) {
-                            AssistChip(onClick = onFlushQueue, label = { Text("대기 ${queuedCount}건 전송") })
-                        }
                     }
-
-                    Text(
-                        text = "배터리: ${deviceContext.batteryPct}% (${if (deviceContext.isCharging) "충전 중: ${deviceContext.chargeSource}" else "배터리 사용"})",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Text(
-                        text = "네트워크: ${deviceContext.networkType}  |  벨소리: ${deviceContext.ringerMode}  |  활성 알림: ${deviceContext.activeNotificationCount}건",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Text(
-                        text = "오프라인 대기 큐: ${queuedCount}건 (Room 영구 저장 · ACK 수신 시 자동 삭제)",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-        }
-
-        // 4. Registered Capabilities (Bidirectional Extensibility)
-        item {
-            Card(modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = "등록된 원격 도구/행동 (${capabilities.size})",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
+                    if (allPermsReady) {
+                        Icon(
+                            imageVector = if (expandPermissions) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                            contentDescription = null,
+                            tint = c.textSecondary,
                         )
-                        Text(
-                            text = if (settings.allowRemoteActions) "행동 허용" else "읽기 전용",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = if (settings.allowRemoteActions) {
-                                MaterialTheme.colorScheme.secondary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                }
+
+                AnimatedVisibility(visible = !allPermsReady || expandPermissions) {
+                    Column(
+                        modifier = Modifier.padding(top = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        HorizontalDivider(color = c.border)
+                        PermissionCheckItem(
+                            title = "알림 접근 권한",
+                            subtitle = if (notifAccessGranted) "허용됨" else "알림 수집·답장에 필수",
+                            granted = notifAccessGranted,
+                            onFix = { context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) },
+                        )
+                        PermissionCheckItem(
+                            title = "알림 표시 권한",
+                            subtitle = if (postNotifGranted) "허용됨" else "포그라운드 및 채팅 알림 표시",
+                            granted = postNotifGranted,
+                            onFix = {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    postNotifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                }
+                            },
+                        )
+                        PermissionCheckItem(
+                            title = "배터리 최적화 제외",
+                            subtitle = if (batteryOptIgnored) "제외됨" else "절전 시 연결 끊김 방지",
+                            granted = batteryOptIgnored,
+                            onFix = {
+                                val intent = Intent(
+                                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                    Uri.parse("package:${context.packageName}"),
+                                )
+                                runCatching { context.startActivity(intent) }.onFailure {
+                                    context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                }
                             },
                         )
                     }
+                }
+            }
+        }
+
+        // 4. Granular Global Action Security Matrix
+        item {
+            PulseSectionHeader(
+                title = "전역 행동 · 도구 지시 보안",
+                subtitle = "읽기 도구(상태·알림 조회)는 항상 허용 · 쓰기 행동은 아래 개별 스위치 + 텔레그램 승인 이중 제어",
+            )
+            Spacer(Modifier.height(8.dp))
+            PulseCard(contentPadding = 16.dp) {
+                ActionPermissionKeys.ALL.forEachIndexed { index, actionKey ->
+                    GlobalActionToggleRow(
+                        actionName = actionKey,
+                        checked = settings.isGlobalActionAllowed(actionKey),
+                        onCheckedChange = { allowed -> onToggleGlobalAction(actionKey, allowed) },
+                        compact = true,
+                    )
+                    if (index < ActionPermissionKeys.ALL.lastIndex) {
+                        HorizontalDivider(color = c.border, modifier = Modifier.padding(vertical = 4.dp))
+                    }
+                }
+
+                HorizontalDivider(color = c.border, modifier = Modifier.padding(vertical = 10.dp))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(c.surfaceSubtle)
+                        .border(1.dp, c.border, RoundedCornerShape(12.dp))
+                        .clickable(onClick = onOpenAppPermissions)
+                        .padding(horizontal = 12.dp, vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Default.Shield,
+                            contentDescription = null,
+                            tint = c.accent,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(9.dp))
+                        Column {
+                            Text(
+                                text = "앱별 행동 보안 예외 관리",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = c.textPrimary,
+                            )
+                            Text(
+                                text = if (overrideCount > 0) {
+                                    "${overrideCount}개 앱에 개별 허용/차단 정책 적용 중"
+                                } else {
+                                    "특정 앱만 답장 허용 또는 금융 앱 전면 차단 설정"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = c.textSecondary,
+                            )
+                        }
+                    }
+                    Icon(
+                        Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = null,
+                        tint = c.textMuted,
+                    )
+                }
+            }
+        }
+
+        // 5. Compact Advertised Capabilities Summary
+        item {
+            PulseSectionHeader(
+                title = "에이전트에 공개된 도구 (${capabilities.size})",
+            )
+            Spacer(Modifier.height(8.dp))
+            PulseCard(contentPadding = 14.dp) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     capabilities.forEach { cap ->
-                        val active = cap.kind == "read" || settings.allowRemoteActions
+                        val isRead = cap.kind == "read"
+                        val globalOn = isRead || settings.isGlobalActionAllowed(cap.name)
+                        val hasAppAllow = !isRead && settings.hasAnyPerAppAllow(cap.name)
+                        val (badgeText, fg, bg) = when {
+                            isRead -> Triple("읽기 · 활성", c.accent, c.accentSoft)
+                            globalOn -> Triple("전역 허용", c.emerald, c.emeraldSoft)
+                            hasAppAllow -> Triple("앱별 허용", c.amber, c.amberSoft)
+                            else -> Triple("차단됨", c.textMuted, c.surfaceElevated)
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -323,65 +473,130 @@ fun DashboardScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "${cap.name} [${cap.kind}]",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.Medium,
+                                    text = cap.name,
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                    color = c.textPrimary,
                                 )
                                 Text(
                                     text = cap.description,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = c.textMuted,
                                 )
                             }
-                            Text(
-                                text = if (active) "활성" else "차단",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (active) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error,
-                            )
+                            Spacer(Modifier.width(8.dp))
+                            PulseBadge(text = badgeText, textColor = fg, bgColor = bg)
                         }
                     }
                 }
             }
         }
 
-        item { Spacer(Modifier.height(16.dp)) }
+        item { Spacer(Modifier.height(8.dp)) }
     }
 }
 
 @Composable
-private fun PermissionRow(
+private fun HeroActionPill(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val c = PulseThemeColors
+    Surface(
+        modifier = modifier
+            .clip(RoundedCornerShape(13.dp))
+            .clickable(onClick = onClick),
+        color = c.surfaceElevated,
+        shape = RoundedCornerShape(13.dp),
+        border = BorderStroke(1.dp, c.borderStrong),
+    ) {
+        Row(
+            modifier = Modifier.padding(vertical = 10.dp, horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            Icon(icon, contentDescription = null, tint = c.textPrimary, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                color = c.textPrimary,
+            )
+        }
+    }
+}
+
+@Composable
+private fun TelemetryTile(
+    icon: ImageVector,
+    label: String,
+    value: String,
+    tint: Color,
+    onClick: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val c = PulseThemeColors
+    PulseCard(
+        modifier = modifier,
+        cornerRadius = 16.dp,
+        contentPadding = 12.dp,
+        onClick = onClick,
+    ) {
+        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = value,
+            style = MaterialTheme.typography.titleMedium,
+            color = c.textPrimary,
+            maxLines = 1,
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = c.textMuted,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun PermissionCheckItem(
     title: String,
     subtitle: String,
     granted: Boolean,
-    actionLabel: String,
-    onAction: () -> Unit,
+    onFix: () -> Unit,
 ) {
+    val c = PulseThemeColors
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
             Icon(
-                imageVector = if (granted) Icons.Default.CheckCircle else Icons.Default.Warning,
+                imageVector = if (granted) Icons.Default.CheckCircle else Icons.Default.Notifications,
                 contentDescription = null,
-                tint = if (granted) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error,
-                modifier = Modifier.size(22.dp),
+                tint = if (granted) c.emerald else c.amber,
+                modifier = Modifier.size(18.dp),
             )
             Spacer(Modifier.width(10.dp))
             Column {
-                Text(title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                Text(
-                    subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Text(title, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = c.textPrimary)
+                Text(subtitle, style = MaterialTheme.typography.labelSmall, color = c.textSecondary)
             }
         }
         if (!granted) {
-            Spacer(Modifier.width(8.dp))
-            Button(onClick = onAction) {
-                Text(actionLabel)
+            Button(
+                onClick = onFix,
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = Color.White),
+            ) {
+                Text("허용", style = MaterialTheme.typography.labelMedium)
             }
         }
     }

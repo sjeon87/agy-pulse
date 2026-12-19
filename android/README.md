@@ -21,7 +21,7 @@
 - **양방향 명령/행동 확장 골격 (`ActionRegistry`)**
   - 기본 내장 읽기 도구(`kind = "read"`): `device.status`, `notifications.list`
   - 기본 내장 쓰기 행동(`kind = "action"`): `notification.reply` (`RemoteInput` 인라인 답장), `notification.dismiss`, `notification.open`
-  - **이중 보안 게이트**: 기기 앱 설정의 **"원격 쓰기 행동 허용"** 스위치가 꺼져 있으면 읽기 전용으로만 동작(`ACTION_DISABLED`), 켜져 있어도 `agy-pulse` 데몬의 텔레그램 `PreToolUse` 승인을 통과해야 실행됩니다.
+  - **세분화된 이중 보안 게이트**: 전역 스위치 3종(**답장 · 알림 삭제 · 알림 열기**)을 각각 독립 제어하고, **앱 권한** 탭에서 앱별 개별 예외(**전역 따름 / 허용 / 차단**)를 지정할 수 있습니다. 허용된 행동도 `agy-pulse` 데몬의 텔레그램/앱 인라인 `PreToolUse` 승인을 통과해야 실행됩니다.
 
 ## 빌드 및 사이드로드 설치
 

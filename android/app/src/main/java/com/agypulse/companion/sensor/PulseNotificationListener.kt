@@ -186,6 +186,8 @@ class PulseNotificationListener : NotificationListenerService() {
         }
     }
 
+    internal fun resolvePackageInternal(key: String): String? = findActiveByKey(key)?.packageName
+
     private fun findActiveByKey(key: String): StatusBarNotification? {
         return runCatching { activeNotifications?.firstOrNull { it.key == key } }.getOrNull()
     }
@@ -220,6 +222,10 @@ class PulseNotificationListener : NotificationListenerService() {
                 includeOngoing: Boolean,
             ): List<NotificationPayload> {
                 return instanceRef.get()?.listActivePayloads(packageFilter, includeOngoing).orEmpty()
+            }
+
+            override fun resolvePackageForKey(key: String): String? {
+                return instanceRef.get()?.resolvePackageInternal(key)
             }
 
             override fun replyToNotification(key: String, text: String): ActionResult {

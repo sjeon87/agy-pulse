@@ -6,21 +6,29 @@ import android.content.Context
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -28,29 +36,26 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.InputChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -63,7 +68,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -77,6 +84,10 @@ import com.agypulse.companion.bridge.BridgeRuntimeState
 import com.agypulse.companion.bridge.ConnectionStatus
 import com.agypulse.companion.data.db.ChatMessageEntity
 import com.agypulse.companion.protocol.ChatAttachmentPayload
+import com.agypulse.companion.ui.components.LiveStatusDot
+import com.agypulse.companion.ui.components.PulseBadge
+import com.agypulse.companion.ui.components.PulseCard
+import com.agypulse.companion.ui.theme.PulseThemeColors
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -114,10 +125,12 @@ fun ChatScreen(
     onDecideApproval: (approvalId: String, approved: Boolean) -> Unit,
     onClearChat: () -> Unit,
 ) {
+    val c = PulseThemeColors
     val context = LocalContext.current
     val listState = rememberLazyListState()
     val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
     var draft by rememberSaveable { mutableStateOf("") }
+    var showCommands by rememberSaveable { mutableStateOf(false) }
 
     val docPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments(),
@@ -137,27 +150,28 @@ fun ChatScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .imePadding(),
+            .background(c.bg)
+            .windowInsetsPadding(WindowInsets.ime.exclude(WindowInsets.navigationBars)),
     ) {
-        // 1. Compact live connection strip
-        ConnectionStrip(
+        // 1. Frameless Sleek Chat Header
+        ChatHeader(
             bridgeState = bridgeState,
             messageCount = messages.size,
             onClearChat = onClearChat,
         )
 
-        // 2. Chat timeline
+        // 2. Message Timeline
         LazyColumn(
             state = listState,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (messages.isEmpty()) {
                 item {
-                    EmptyChatWelcomeCard(onQuickPrompt = { onSendMessage(it) })
+                    EmptyChatWelcome(onQuickPrompt = { onSendMessage(it) })
                 }
             }
 
@@ -195,182 +209,342 @@ fun ChatScreen(
             }
         }
 
-        HorizontalDivider()
-
-        // 3. Quick Slash Command chips
-        LazyRow(
-            modifier = Modifier.fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            items(QUICK_COMMANDS) { qc ->
-                SuggestionChip(
-                    onClick = {
-                        if (qc.sendImmediately) {
-                            onSendMessage(qc.command)
-                        } else {
-                            draft = qc.command
-                        }
-                    },
-                    label = { Text(qc.label, style = MaterialTheme.typography.labelMedium) },
-                )
+        // 3. Collapsible Slash Command Strip
+        AnimatedVisibility(visible = showCommands) {
+            LazyRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(c.surfaceSubtle)
+                    .padding(vertical = 8.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(QUICK_COMMANDS) { qc ->
+                    Surface(
+                        color = c.surface,
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(1.dp, c.border),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable {
+                                if (qc.sendImmediately) {
+                                    onSendMessage(qc.command)
+                                    showCommands = false
+                                } else {
+                                    draft = qc.command
+                                    showCommands = false
+                                }
+                            },
+                    ) {
+                        Text(
+                            text = qc.label,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = c.textPrimary,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                }
             }
         }
 
-        // 4. Pending attachment preview chips / error banner
+        // 4. Attachment Error / Preview
         if (!attachmentError.isNullOrBlank()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.errorContainer)
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                    .background(c.crimsonSoft)
+                    .padding(horizontal = 14.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Text(
                     text = attachmentError,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    color = c.crimson,
                     modifier = Modifier.weight(1f),
                 )
                 IconButton(onClick = onDismissAttachmentError, modifier = Modifier.size(24.dp)) {
-                    Icon(Icons.Default.Close, contentDescription = "닫기", modifier = Modifier.size(16.dp))
+                    Icon(Icons.Default.Close, contentDescription = "닫기", tint = c.crimson, modifier = Modifier.size(16.dp))
                 }
             }
         }
 
         if (pendingAttachments.isNotEmpty()) {
             LazyRow(
-                modifier = Modifier.fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp),
+                contentPadding = PaddingValues(horizontal = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 itemsIndexed(pendingAttachments) { idx, att ->
                     val kb = ((att.sizeBytes + 1023L) / 1024L).coerceAtLeast(1L)
-                    InputChip(
-                        selected = true,
-                        onClick = { onRemoveAttachment(idx) },
-                        label = { Text("${att.filename.take(20)} (${kb}KB)", style = MaterialTheme.typography.labelSmall) },
-                        trailingIcon = {
-                            Icon(Icons.Default.Close, contentDescription = "제거", modifier = Modifier.size(14.dp))
-                        },
-                    )
+                    Surface(
+                        color = c.accentSoft,
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(1.dp, c.accentBorder),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable { onRemoveAttachment(idx) },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Text(
+                                text = "${att.filename.take(18)} · ${kb}KB",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = c.accent,
+                            )
+                            Icon(Icons.Default.Close, contentDescription = "제거", tint = c.accent, modifier = Modifier.size(13.dp))
+                        }
+                    }
                 }
             }
         }
 
-        // 5. Message Composer
-        Row(
+        // 5. Floating Pill Composer
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.Bottom,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                .padding(horizontal = 12.dp, vertical = 10.dp),
         ) {
-            IconButton(
-                onClick = { docPicker.launch(arrayOf("*/*")) },
+            Surface(
+                color = c.surface,
+                shape = RoundedCornerShape(26.dp),
+                border = BorderStroke(1.dp, c.borderStrong),
+                modifier = Modifier.fillMaxWidth(),
             ) {
-                Icon(Icons.Default.AttachFile, contentDescription = "파일 첨부")
-            }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 6.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.Bottom,
+                ) {
+                    IconButton(
+                        onClick = { docPicker.launch(arrayOf("*/*")) },
+                        modifier = Modifier.size(40.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.Add,
+                            contentDescription = "첨부",
+                            tint = c.textSecondary,
+                            modifier = Modifier.size(21.dp),
+                        )
+                    }
 
-            OutlinedTextField(
-                value = draft,
-                onValueChange = { draft = it },
-                modifier = Modifier.weight(1f),
-                placeholder = { Text("메시지 또는 /명령 입력…") },
-                maxLines = 4,
-                shape = RoundedCornerShape(20.dp),
-            )
+                    IconButton(
+                        onClick = { showCommands = !showCommands },
+                        modifier = Modifier.size(40.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.Terminal,
+                            contentDescription = "슬래시 명령",
+                            tint = if (showCommands) c.accent else c.textSecondary,
+                            modifier = Modifier.size(19.dp),
+                        )
+                    }
 
-            FilledIconButton(
-                onClick = {
-                    val toSend = draft
-                    draft = ""
-                    onSendMessage(toSend)
-                },
-                enabled = draft.isNotBlank() || pendingAttachments.isNotEmpty(),
-            ) {
-                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "전송")
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 4.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        if (draft.isEmpty()) {
+                            Text(
+                                text = "메시지 또는 /명령 입력…",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = c.textMuted,
+                            )
+                        }
+                        BasicTextField(
+                            value = draft,
+                            onValueChange = { draft = it },
+                            textStyle = MaterialTheme.typography.bodyMedium.copy(color = c.textPrimary),
+                            cursorBrush = SolidColor(c.accent),
+                            maxLines = 5,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+
+                    Spacer(Modifier.width(4.dp))
+
+                    val canSend = draft.isNotBlank() || pendingAttachments.isNotEmpty()
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (canSend) {
+                                    Brush.linearGradient(listOf(c.accent, c.accentEnd))
+                                } else {
+                                    SolidColor(c.surfaceElevated)
+                                },
+                            )
+                            .clickable(enabled = canSend) {
+                                val toSend = draft
+                                draft = ""
+                                showCommands = false
+                                onSendMessage(toSend)
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.Send,
+                            contentDescription = "전송",
+                            tint = if (canSend) Color.White else c.textMuted,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
             }
         }
     }
 }
 
 @Composable
-private fun ConnectionStrip(
+private fun ChatHeader(
     bridgeState: BridgeRuntimeState,
     messageCount: Int,
     onClearChat: () -> Unit,
 ) {
-    val (dotColor, label) = when (bridgeState.status) {
-        ConnectionStatus.CONNECTED -> Color(0xFF2E7D32) to "실시간 연결됨 · 텔레그램과 세션·승인 동기화"
-        ConnectionStatus.CONNECTING -> Color(0xFFEF6C00) to "데몬 연결 중…"
-        ConnectionStatus.RECONNECTING -> Color(0xFFEF6C00) to "재연결 대기 (#${bridgeState.reconnectAttempt}) · 오프라인 전송 가능"
-        ConnectionStatus.ERROR -> Color(0xFFC62828) to "연결 오류 · 대시보드/설정을 확인하세요"
-        ConnectionStatus.STOPPED -> Color(0xFF757575) to "브리지 꺼짐 · 대시보드에서 켜세요"
+    val c = PulseThemeColors
+    val subtitle = when (bridgeState.status) {
+        ConnectionStatus.CONNECTED -> "실시간 연결됨"
+        ConnectionStatus.CONNECTING -> "연결 중…"
+        ConnectionStatus.RECONNECTING -> "재연결 대기 (#${bridgeState.reconnectAttempt})"
+        ConnectionStatus.ERROR -> "연결 오류"
+        ConnectionStatus.STOPPED -> "오프라인"
     }
 
-    Surface(
-        tonalElevation = 2.dp,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
+    Column(modifier = Modifier.fillMaxWidth().background(c.bg)) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 6.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     modifier = Modifier
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(dotColor),
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                        .size(36.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Brush.linearGradient(listOf(c.accent, c.accentEnd))),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        Icons.Default.AutoAwesome,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                Spacer(Modifier.width(11.dp))
+                Column {
+                    Text(
+                        text = "agy-pulse",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = c.textPrimary,
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        LiveStatusDot(bridgeState.status, size = 6.dp)
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = c.textSecondary,
+                        )
+                    }
+                }
             }
             if (messageCount > 0) {
-                IconButton(onClick = onClearChat, modifier = Modifier.size(28.dp)) {
+                IconButton(onClick = onClearChat) {
                     Icon(
                         Icons.Default.DeleteOutline,
                         contentDescription = "대화 기록 지우기",
-                        modifier = Modifier.size(18.dp),
+                        tint = c.textMuted,
+                        modifier = Modifier.size(20.dp),
                     )
                 }
             }
         }
+        HorizontalDivider(color = c.border, thickness = 1.dp)
     }
 }
 
 @Composable
-private fun EmptyChatWelcomeCard(onQuickPrompt: (String) -> Unit) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+private fun EmptyChatWelcome(onQuickPrompt: (String) -> Unit) {
+    val c = PulseThemeColors
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 36.dp, bottom = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(
-                text = "agy-pulse 채팅",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
+        Box(
+            modifier = Modifier
+                .size(56.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .background(Brush.linearGradient(listOf(c.accentSoft, c.surfaceElevated)))
+                .border(1.dp, c.accentBorder, RoundedCornerShape(18.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                Icons.Default.AutoAwesome,
+                contentDescription = null,
+                tint = c.accent,
+                modifier = Modifier.size(26.dp),
             )
-            Text(
-                text = "텔레그램과 동일한 agy 메인 세션에 바로 대화하고, 도구 실행 승인(✅/❌)과 프로액티브 알림도 여기서 바로 받을 수 있습니다.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { onQuickPrompt("/status") }) {
-                    Text("/status")
-                }
-                OutlinedButton(onClick = { onQuickPrompt("오늘 일정과 중요한 알림 요약해줘") }) {
-                    Text("오늘 요약")
+        }
+        Text(
+            text = "무엇을 도와드릴까요?",
+            style = MaterialTheme.typography.headlineSmall,
+            color = c.textPrimary,
+        )
+        Text(
+            text = "텔레그램과 같은 메인 세션에 대화하고,\n도구 승인 카드와 알림 브리핑도 여기서 바로 처리합니다.",
+            style = MaterialTheme.typography.bodySmall,
+            color = c.textSecondary,
+        )
+
+        Spacer(Modifier.height(4.dp))
+
+        val starters = listOf(
+            "오늘 일정과 중요한 알림 요약해줘",
+            "/status",
+            "/android status",
+            "/digest",
+        )
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            starters.chunked(2).forEach { pair ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    pair.forEach { prompt ->
+                        PulseCard(
+                            modifier = Modifier.weight(1f),
+                            containerColor = c.surface,
+                            borderColor = c.border,
+                            cornerRadius = 14.dp,
+                            contentPadding = 12.dp,
+                            onClick = { onQuickPrompt(prompt) },
+                        ) {
+                            Text(
+                                text = prompt,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = c.textPrimary,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -379,46 +553,53 @@ private fun EmptyChatWelcomeCard(onQuickPrompt: (String) -> Unit) {
 
 @Composable
 private fun UserMessageBubble(msg: ChatMessageEntity, timeFmt: SimpleDateFormat) {
-    Row(
+    val c = PulseThemeColors
+    Column(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.End,
+        horizontalAlignment = Alignment.End,
     ) {
-        Surface(
-            color = MaterialTheme.colorScheme.primaryContainer,
-            shape = RoundedCornerShape(16.dp, 16.dp, 4.dp, 16.dp),
-            modifier = Modifier.widthIn(max = 300.dp),
+        Box(
+            modifier = Modifier
+                .widthIn(max = 296.dp)
+                .clip(RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp))
+                .background(Brush.linearGradient(listOf(c.accent, c.accentEnd))),
         ) {
-            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                 if (msg.attachmentSummary.isNotBlank()) {
-                    Text(
-                        text = msg.attachmentSummary,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.Medium,
-                    )
-                    Spacer(Modifier.height(4.dp))
+                    Surface(
+                        color = Color.Black.copy(alpha = 0.2f),
+                        shape = RoundedCornerShape(8.dp),
+                    ) {
+                        Text(
+                            text = msg.attachmentSummary,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White,
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
                 }
                 SelectionContainer {
                     Text(
                         text = msg.text,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        color = Color.White,
                     )
                 }
-                Spacer(Modifier.height(4.dp))
-                val statusMark = when (msg.status) {
-                    "pending" -> "⏳"
-                    "failed" -> "⚠️"
-                    else -> "✓"
-                }
-                Text(
-                    text = "${timeFmt.format(Date(msg.timestampMs))} $statusMark",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.7f),
-                    modifier = Modifier.align(Alignment.End),
-                )
             }
         }
+        Spacer(Modifier.height(3.dp))
+        val statusMark = when (msg.status) {
+            "pending" -> "전송 대기"
+            "failed" -> "실패"
+            else -> "전송됨"
+        }
+        Text(
+            text = "${timeFmt.format(Date(msg.timestampMs))} · $statusMark",
+            style = MaterialTheme.typography.labelSmall,
+            color = if (msg.status == "failed") c.crimson else c.textMuted,
+            modifier = Modifier.padding(end = 4.dp),
+        )
     }
 }
 
@@ -428,16 +609,18 @@ private fun AssistantMessageBubble(
     timeFmt: SimpleDateFormat,
     onCopy: () -> Unit,
 ) {
-    Row(
+    val c = PulseThemeColors
+    Column(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.Start,
+        horizontalAlignment = Alignment.Start,
     ) {
         Surface(
-            color = MaterialTheme.colorScheme.surfaceVariant,
-            shape = RoundedCornerShape(4.dp, 16.dp, 16.dp, 16.dp),
-            modifier = Modifier.widthIn(max = 330.dp),
+            color = c.surface,
+            shape = RoundedCornerShape(6.dp, 20.dp, 20.dp, 20.dp),
+            border = BorderStroke(1.dp, c.border),
+            modifier = Modifier.widthIn(max = 340.dp),
         ) {
-            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -445,27 +628,32 @@ private fun AssistantMessageBubble(
                 ) {
                     Text(
                         text = msg.title.ifBlank { "agy-pulse" },
-                        style = MaterialTheme.typography.labelSmall,
+                        style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary,
+                        color = c.accent,
                     )
                     IconButton(onClick = onCopy, modifier = Modifier.size(22.dp)) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = "복사", modifier = Modifier.size(14.dp))
+                        Icon(
+                            Icons.Default.ContentCopy,
+                            contentDescription = "복사",
+                            tint = c.textMuted,
+                            modifier = Modifier.size(14.dp),
+                        )
                     }
                 }
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(5.dp))
                 SelectionContainer {
                     MarkdownLiteText(text = msg.text)
                 }
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = timeFmt.format(Date(msg.timestampMs)),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                    modifier = Modifier.align(Alignment.End),
-                )
             }
         }
+        Spacer(Modifier.height(3.dp))
+        Text(
+            text = timeFmt.format(Date(msg.timestampMs)),
+            style = MaterialTheme.typography.labelSmall,
+            color = c.textMuted,
+            modifier = Modifier.padding(start = 6.dp),
+        )
     }
 }
 
@@ -475,54 +663,50 @@ private fun ProactiveMessageCard(
     timeFmt: SimpleDateFormat,
     onCopy: () -> Unit,
 ) {
-    val sourceBadge = when (msg.source) {
-        "email" -> "📧 이메일"
-        "calendar" -> "📅 캘린더"
-        "android" -> "📱 안드로이드 알림"
-        "schedule" -> "⏰ 예약 브리핑"
-        "webhook" -> "🔗 웹훅"
-        else -> "🔔 ${msg.source}"
+    val c = PulseThemeColors
+    val (sourceLabel, badgeColor, badgeBg) = when (msg.source) {
+        "email" -> Triple("이메일", c.accent, c.accentSoft)
+        "calendar" -> Triple("캘린더", c.emerald, c.emeraldSoft)
+        "android" -> Triple("안드로이드 알림", c.amber, c.amberSoft)
+        "schedule" -> Triple("예약 브리핑", c.emerald, c.emeraldSoft)
+        else -> Triple(msg.source.ifBlank { "알림" }, c.accent, c.accentSoft)
     }
 
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+    PulseCard(
+        containerColor = c.surface,
+        borderColor = c.borderStrong,
+        cornerRadius = 18.dp,
+        contentPadding = 14.dp,
     ) {
-        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            PulseBadge(text = sourceLabel, textColor = badgeColor, bgColor = badgeBg)
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = sourceBadge,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    text = timeFmt.format(Date(msg.timestampMs)),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = c.textMuted,
                 )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = timeFmt.format(Date(msg.timestampMs)),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.75f),
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    IconButton(onClick = onCopy, modifier = Modifier.size(22.dp)) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = "복사", modifier = Modifier.size(14.dp))
-                    }
+                Spacer(Modifier.width(4.dp))
+                IconButton(onClick = onCopy, modifier = Modifier.size(22.dp)) {
+                    Icon(Icons.Default.ContentCopy, contentDescription = "복사", tint = c.textMuted, modifier = Modifier.size(14.dp))
                 }
             }
-            if (msg.title.isNotBlank()) {
-                Text(
-                    text = msg.title,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                )
-            }
-            SelectionContainer {
-                MarkdownLiteText(text = msg.text)
-            }
+        }
+        if (msg.title.isNotBlank()) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = msg.title,
+                style = MaterialTheme.typography.titleSmall,
+                color = c.textPrimary,
+            )
+        }
+        Spacer(Modifier.height(5.dp))
+        SelectionContainer {
+            MarkdownLiteText(text = msg.text)
         }
     }
 }
@@ -533,38 +717,34 @@ private fun SystemMessageCard(
     timeFmt: SimpleDateFormat,
     onCopy: () -> Unit,
 ) {
-    Surface(
-        tonalElevation = 1.dp,
-        shape = RoundedCornerShape(12.dp),
-        modifier = Modifier.fillMaxWidth(),
+    val c = PulseThemeColors
+    PulseCard(
+        containerColor = c.surfaceSubtle,
+        borderColor = c.border,
+        cornerRadius = 16.dp,
+        contentPadding = 12.dp,
     ) {
-        Column(modifier = Modifier.padding(11.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            PulseBadge(text = "명령 응답", textColor = c.textSecondary, bgColor = c.surfaceElevated)
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = "⚡ 시스템 응답",
+                    text = timeFmt.format(Date(msg.timestampMs)),
                     style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.secondary,
+                    color = c.textMuted,
                 )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = timeFmt.format(Date(msg.timestampMs)),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    IconButton(onClick = onCopy, modifier = Modifier.size(20.dp)) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = "복사", modifier = Modifier.size(13.dp))
-                    }
+                Spacer(Modifier.width(4.dp))
+                IconButton(onClick = onCopy, modifier = Modifier.size(20.dp)) {
+                    Icon(Icons.Default.ContentCopy, contentDescription = "복사", tint = c.textMuted, modifier = Modifier.size(13.dp))
                 }
             }
-            SelectionContainer {
-                MarkdownLiteText(text = msg.text)
-            }
+        }
+        Spacer(Modifier.height(6.dp))
+        SelectionContainer {
+            MarkdownLiteText(text = msg.text)
         }
     }
 }
@@ -576,120 +756,148 @@ private fun ApprovalCardItem(
     onApprove: () -> Unit,
     onReject: () -> Unit,
 ) {
+    val c = PulseThemeColors
     val isPending = msg.status == "approval_pending"
-    val container = when (msg.status) {
-        "approved" -> MaterialTheme.colorScheme.secondaryContainer
-        "rejected" -> MaterialTheme.colorScheme.surfaceVariant
-        else -> MaterialTheme.colorScheme.errorContainer
+    val (bg, border, iconTint) = when (msg.status) {
+        "approved" -> Triple(c.emeraldSoft, c.emeraldBorder, c.emerald)
+        "rejected" -> Triple(c.surfaceSubtle, c.border, c.textMuted)
+        else -> Triple(c.amberSoft, c.amberBorder, c.amber)
     }
 
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = container),
+    PulseCard(
+        containerColor = bg,
+        borderColor = border,
+        cornerRadius = 18.dp,
+        contentPadding = 14.dp,
     ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Default.Security, contentDescription = null, tint = iconTint, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(7.dp))
+                Text(
+                    text = "도구 실행 승인 · ${msg.approvalTool.ifBlank { "tool" }}",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = c.textPrimary,
+                )
+            }
+            Text(
+                text = timeFmt.format(Date(msg.timestampMs)),
+                style = MaterialTheme.typography.labelSmall,
+                color = c.textMuted,
+            )
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        Surface(
+            color = c.codeBg,
+            shape = RoundedCornerShape(10.dp),
+            border = BorderStroke(1.dp, c.border),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            SelectionContainer {
+                Text(
+                    text = msg.text,
+                    modifier = Modifier.padding(10.dp),
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        color = c.textPrimary,
+                    ),
+                )
+            }
+        }
+
+        if (msg.approvalReason.isNotBlank()) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "${msg.approvalReason} · 출처 ${msg.source}",
+                style = MaterialTheme.typography.labelMedium,
+                color = c.textSecondary,
+            )
+        }
+
+        Spacer(Modifier.height(10.dp))
+
+        if (isPending) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Security, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = "도구 실행 승인 (${msg.approvalTool.ifBlank { "tool" }})",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-                Text(
-                    text = timeFmt.format(Date(msg.timestampMs)),
-                    style = MaterialTheme.typography.labelSmall,
-                )
-            }
-
-            Surface(
-                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.8f),
-                shape = RoundedCornerShape(8.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                SelectionContainer {
-                    Text(
-                        text = msg.text,
-                        modifier = Modifier.padding(10.dp),
-                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                    )
-                }
-            }
-
-            if (msg.approvalReason.isNotBlank()) {
-                Text(
-                    text = "사유: ${msg.approvalReason} (출처: ${msg.source})",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            }
-
-            if (isPending) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                Button(
+                    onClick = onApprove,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = c.emerald,
+                        contentColor = Color(0xFF042117),
+                    ),
                 ) {
-                    Button(
-                        onClick = onApprove,
-                        modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2E7D32)),
-                    ) {
-                        Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("승인")
-                    }
-                    OutlinedButton(
-                        onClick = onReject,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("거절")
-                    }
+                    Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("승인", fontWeight = FontWeight.Bold)
                 }
-            } else {
-                val badge = if (msg.status == "approved") "✅ 승인 완료" else "❌ 거절됨"
-                Text(
-                    text = "$badge${if (msg.approvalReason.isNotBlank()) " · ${msg.approvalReason}" else ""}",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
+                OutlinedButton(
+                    onClick = onReject,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, c.crimsonBorder),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = c.crimson),
+                ) {
+                    Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("거절", fontWeight = FontWeight.Bold)
+                }
             }
+        } else {
+            val statusText = if (msg.status == "approved") "승인됨" else "거절됨"
+            PulseBadge(
+                text = "$statusText${if (msg.approvalReason.isNotBlank()) " · ${msg.approvalReason}" else ""}",
+                textColor = if (msg.status == "approved") c.emerald else c.textSecondary,
+                bgColor = if (msg.status == "approved") c.emeraldSoft else c.surfaceElevated,
+                borderColor = if (msg.status == "approved") c.emeraldBorder else c.border,
+            )
         }
     }
 }
 
 @Composable
 private fun TypingBubble(label: String) {
+    val c = PulseThemeColors
     Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        shape = RoundedCornerShape(14.dp),
+        color = c.surface,
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, c.border),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(9.dp),
         ) {
-            CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp)
-            Text(text = label, style = MaterialTheme.typography.bodySmall)
+            CircularProgressIndicator(
+                modifier = Modifier.size(14.dp),
+                strokeWidth = 2.dp,
+                color = c.accent,
+            )
+            Text(text = label, style = MaterialTheme.typography.bodySmall, color = c.textSecondary)
         }
     }
 }
 
 @Composable
 private fun MarkdownLiteText(text: String) {
+    val c = PulseThemeColors
     val parts = remember(text) { splitCodeFences(text) }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         parts.forEach { (isCode, content) ->
             if (isCode) {
                 Surface(
-                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
-                    shape = RoundedCornerShape(8.dp),
+                    color = c.codeBg,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, c.border),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
@@ -698,15 +906,20 @@ private fun MarkdownLiteText(text: String) {
                         style = MaterialTheme.typography.bodySmall.copy(
                             fontFamily = FontFamily.Monospace,
                             lineHeight = 18.sp,
+                            color = c.textPrimary,
                         ),
                     )
                 }
             } else if (content.isNotBlank()) {
-                val codeBg = MaterialTheme.colorScheme.surface.copy(alpha = 0.65f)
-                val annotated = remember(content, codeBg) { formatInlineMarkdown(content, codeBg) }
+                val annotated = remember(content, c.surfaceElevated, c.accent) {
+                    formatInlineMarkdown(content, c.surfaceElevated, c.accent)
+                }
                 Text(
                     text = annotated,
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        lineHeight = 22.sp,
+                        color = c.textPrimary,
+                    ),
                 )
             }
         }
@@ -733,7 +946,7 @@ private fun splitCodeFences(input: String): List<Pair<Boolean, String>> {
     return result
 }
 
-private fun formatInlineMarkdown(text: String, codeBg: Color): AnnotatedString {
+private fun formatInlineMarkdown(text: String, codeBg: Color, codeFg: Color): AnnotatedString {
     val tokenRegex = Regex("(`[^`]+`|\\*\\*[^*]+\\*\\*)")
     return buildAnnotatedString {
         var idx = 0
@@ -743,8 +956,14 @@ private fun formatInlineMarkdown(text: String, codeBg: Color): AnnotatedString {
             }
             val token = m.value
             if (token.startsWith("`") && token.endsWith("`") && token.length >= 2) {
-                withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = codeBg)) {
-                    append(token.substring(1, token.length - 1))
+                withStyle(
+                    SpanStyle(
+                        fontFamily = FontFamily.Monospace,
+                        background = codeBg,
+                        color = codeFg,
+                    ),
+                ) {
+                    append(" ${token.substring(1, token.length - 1)} ")
                 }
             } else if (token.startsWith("**") && token.endsWith("**") && token.length >= 4) {
                 withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {

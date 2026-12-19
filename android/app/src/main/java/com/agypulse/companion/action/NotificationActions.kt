@@ -1,5 +1,6 @@
 package com.agypulse.companion.action
 
+import com.agypulse.companion.data.ActionPermissionKeys
 import com.agypulse.companion.protocol.CapabilitySpec
 import com.agypulse.companion.protocol.NotificationPayload
 import com.agypulse.companion.protocol.PulseJson
@@ -49,7 +50,7 @@ class NotificationsListAction : ActionHandler {
 
 class NotificationReplyAction : ActionHandler {
     override val capability: CapabilitySpec = CapabilitySpec(
-        name = "notification.reply",
+        name = ActionPermissionKeys.REPLY,
         kind = "action",
         description = "Send an inline reply to an active notification exposing RemoteInput",
         paramsSchema = mapOf(
@@ -57,6 +58,14 @@ class NotificationReplyAction : ActionHandler {
             "text" to "string",
         ),
     )
+
+    override val supportsPerAppPolicy: Boolean = true
+
+    override fun resolveTargetPackage(params: JsonObject, ctx: ActionExecutionContext): String? {
+        val key = params["key"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        if (key.isEmpty() || !ctx.notifications.isListenerConnected()) return null
+        return ctx.notifications.resolvePackageForKey(key)
+    }
 
     override suspend fun execute(params: JsonObject, ctx: ActionExecutionContext): ActionResult {
         if (!ctx.notifications.isListenerConnected()) {
@@ -79,11 +88,19 @@ class NotificationReplyAction : ActionHandler {
 
 class NotificationDismissAction : ActionHandler {
     override val capability: CapabilitySpec = CapabilitySpec(
-        name = "notification.dismiss",
+        name = ActionPermissionKeys.DISMISS,
         kind = "action",
         description = "Dismiss a clearable status bar notification by key",
         paramsSchema = mapOf("key" to "string"),
     )
+
+    override val supportsPerAppPolicy: Boolean = true
+
+    override fun resolveTargetPackage(params: JsonObject, ctx: ActionExecutionContext): String? {
+        val key = params["key"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        if (key.isEmpty() || !ctx.notifications.isListenerConnected()) return null
+        return ctx.notifications.resolvePackageForKey(key)
+    }
 
     override suspend fun execute(params: JsonObject, ctx: ActionExecutionContext): ActionResult {
         if (!ctx.notifications.isListenerConnected()) {
@@ -102,11 +119,19 @@ class NotificationDismissAction : ActionHandler {
 
 class NotificationOpenAction : ActionHandler {
     override val capability: CapabilitySpec = CapabilitySpec(
-        name = "notification.open",
+        name = ActionPermissionKeys.OPEN,
         kind = "action",
         description = "Trigger an active notification's contentIntent on the device",
         paramsSchema = mapOf("key" to "string"),
     )
+
+    override val supportsPerAppPolicy: Boolean = true
+
+    override fun resolveTargetPackage(params: JsonObject, ctx: ActionExecutionContext): String? {
+        val key = params["key"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        if (key.isEmpty() || !ctx.notifications.isListenerConnected()) return null
+        return ctx.notifications.resolvePackageForKey(key)
+    }
 
     override suspend fun execute(params: JsonObject, ctx: ActionExecutionContext): ActionResult {
         if (!ctx.notifications.isListenerConnected()) {

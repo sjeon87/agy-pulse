@@ -4,31 +4,49 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Dashboard
-import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
-import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.Scaffold
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -40,11 +58,12 @@ import com.agypulse.companion.ui.screens.ChatScreen
 import com.agypulse.companion.ui.screens.DashboardScreen
 import com.agypulse.companion.ui.screens.SettingsScreen
 import com.agypulse.companion.ui.theme.AgyPulseTheme
+import com.agypulse.companion.ui.theme.PulseThemeColors
 
 private enum class MainTab(val label: String, val icon: ImageVector) {
     CHAT("채팅", Icons.AutoMirrored.Filled.Chat),
     DASHBOARD("대시보드", Icons.Default.Dashboard),
-    FILTERS("앱 필터", Icons.Default.FilterList),
+    APPS("앱 권한", Icons.Default.Shield),
     LOGS("로그", Icons.Default.History),
     SETTINGS("설정", Icons.Default.Settings),
 }
@@ -61,9 +80,9 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AgyPulseCompanionRoot(vm: MainViewModel = viewModel()) {
+    val c = PulseThemeColors
     var selectedTab by rememberSaveable { mutableStateOf(MainTab.CHAT) }
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -95,34 +114,13 @@ private fun AgyPulseCompanionRoot(vm: MainViewModel = viewModel()) {
     val loadingApps by vm.loadingApps.collectAsStateWithLifecycle()
     val healthTestStatus by vm.healthTestStatus.collectAsStateWithLifecycle()
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("agy-pulse · ${selectedTab.label}") },
-            )
-        },
-        bottomBar = {
-            NavigationBar {
-                MainTab.entries.forEach { tab ->
-                    NavigationBarItem(
-                        selected = selectedTab == tab,
-                        onClick = { selectedTab = tab },
-                        icon = {
-                            if (tab == MainTab.CHAT && pendingApprovals > 0) {
-                                BadgedBox(badge = { Badge { Text("$pendingApprovals") } }) {
-                                    Icon(tab.icon, contentDescription = tab.label)
-                                }
-                            } else {
-                                Icon(tab.icon, contentDescription = tab.label)
-                            }
-                        },
-                        label = { Text(tab.label) },
-                    )
-                }
-            }
-        },
-    ) { innerPadding ->
-        Box(modifier = Modifier.padding(innerPadding)) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(c.bg)
+            .statusBarsPadding(),
+    ) {
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             when (selectedTab) {
                 MainTab.CHAT -> ChatScreen(
                     messages = chatMessages,
@@ -148,14 +146,18 @@ private fun AgyPulseCompanionRoot(vm: MainViewModel = viewModel()) {
                     onFlushQueue = vm::flushOfflineQueue,
                     onSendTestEvent = vm::sendTestEvent,
                     onRefreshContext = vm::refreshDeviceContext,
+                    onToggleGlobalAction = vm::setGlobalActionAllowed,
+                    onOpenAppPermissions = { selectedTab = MainTab.APPS },
                 )
 
-                MainTab.FILTERS -> AppFilterScreen(
+                MainTab.APPS -> AppFilterScreen(
                     settings = settings,
                     installedApps = installedApps,
                     loadingApps = loadingApps,
                     onSetFilterMode = vm::setFilterMode,
                     onTogglePackage = vm::togglePackage,
+                    onSetPerAppAction = vm::setPerAppActionMode,
+                    onClearPerAppActions = vm::clearPerAppActionOverrides,
                     onUpdateSettings = { transform -> vm.updateSettings(transform) },
                 )
 
@@ -182,9 +184,81 @@ private fun AgyPulseCompanionRoot(vm: MainViewModel = viewModel()) {
                         )
                     },
                     onTestHealth = vm::testHealthCheck,
+                    onToggleGlobalAction = vm::setGlobalActionAllowed,
+                    onOpenAppPermissions = { selectedTab = MainTab.APPS },
                     onToggleProactiveAlerts = vm::setReceiveProactiveAlerts,
                     onUpdateSettings = { transform -> vm.updateSettings(transform) },
                 )
+            }
+        }
+
+        // Sleek Docked Bottom Navigation Bar
+        Surface(color = c.surface, modifier = Modifier.fillMaxWidth()) {
+            Column {
+                HorizontalDivider(color = c.border, thickness = 1.dp)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 6.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceAround,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    MainTab.entries.forEach { tab ->
+                        val selected = selectedTab == tab
+                        val interaction = remember { MutableInteractionSource() }
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable(
+                                    interactionSource = interaction,
+                                    indication = null,
+                                ) { selectedTab = tab }
+                                .padding(vertical = 5.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (selected) c.accentSoft else Color.Transparent)
+                                    .padding(horizontal = 14.dp, vertical = 4.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (tab == MainTab.CHAT && pendingApprovals > 0) {
+                                    BadgedBox(
+                                        badge = {
+                                            Badge(containerColor = c.amber, contentColor = Color(0xFF1F1600)) {
+                                                Text("$pendingApprovals")
+                                            }
+                                        },
+                                    ) {
+                                        Icon(
+                                            tab.icon,
+                                            contentDescription = tab.label,
+                                            tint = if (selected) c.accent else c.textMuted,
+                                            modifier = Modifier.size(20.dp),
+                                        )
+                                    }
+                                } else {
+                                    Icon(
+                                        tab.icon,
+                                        contentDescription = tab.label,
+                                        tint = if (selected) c.accent else c.textMuted,
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = tab.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (selected) c.accent else c.textMuted,
+                            )
+                        }
+                    }
+                }
             }
         }
     }

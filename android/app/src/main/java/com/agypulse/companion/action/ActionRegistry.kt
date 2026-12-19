@@ -20,6 +20,7 @@ interface DeviceStatusProvider {
 interface NotificationController {
     fun isListenerConnected(): Boolean
     fun listActiveNotifications(packageFilter: String?, includeOngoing: Boolean): List<NotificationPayload>
+    fun resolvePackageForKey(key: String): String?
     fun replyToNotification(key: String, text: String): ActionResult
     fun dismissNotification(key: String): ActionResult
     fun openNotification(key: String): ActionResult
@@ -29,16 +30,20 @@ data class ActionExecutionContext(
     val settingsProvider: () -> BridgeSettings,
     val deviceStatusProvider: DeviceStatusProvider,
     val notifications: NotificationController,
-    val allowRemoteActionsProvider: () -> Boolean = { settingsProvider().allowRemoteActions },
 )
 
 /**
- * Extensible tool/action interface.
- * Future Android actions (app.launch, clipboard.read/write, media.control, intent.send,
- * accessibility.tap, etc.) only need to implement this interface and register in ActionRegistry.
+ * Extensible tool/action interface with centralized global + per-app policy enforcement.
+ * Future Android actions (app.launch, clipboard.write, accessibility.tap, etc.) only need
+ * to implement this interface and optionally override `resolveTargetPackage`.
  */
 interface ActionHandler {
     val capability: CapabilitySpec
+    val supportsPerAppPolicy: Boolean
+        get() = false
+
+    fun resolveTargetPackage(params: JsonObject, ctx: ActionExecutionContext): String? = null
+
     suspend fun execute(params: JsonObject, ctx: ActionExecutionContext): ActionResult
 }
 
@@ -62,11 +67,29 @@ class ActionRegistry(handlers: List<ActionHandler>) {
                 message = "Action '${command.action}' is not registered on this device",
             )
 
-        if (handler.capability.kind != "read" && !ctx.allowRemoteActionsProvider()) {
-            return ActionResult.Failure(
-                errorCode = "ACTION_DISABLED",
-                message = "Remote actions are disabled in agy-pulse Companion settings (read-only mode)",
-            )
+        if (handler.capability.kind != "read") {
+            val settings = ctx.settingsProvider()
+            val targetPkg = runCatching { handler.resolveTargetPackage(command.params, ctx) }.getOrNull()
+
+            if (targetPkg != null) {
+                val decision = settings.evaluateActionPolicy(command.action, targetPkg)
+                if (!decision.allowed) {
+                    return ActionResult.Failure("ACTION_DISABLED", decision.reason)
+                }
+            } else if (!handler.supportsPerAppPolicy) {
+                val decision = settings.evaluateActionPolicy(command.action, null)
+                if (!decision.allowed) {
+                    return ActionResult.Failure("ACTION_DISABLED", decision.reason)
+                }
+            } else {
+                // Per-app-capable handler couldn't resolve targetPkg (e.g. missing key, disconnected listener,
+                // or notification already cleared). Fail fast if neither global nor any per-app override enables it;
+                // otherwise let handler return accurate PERMISSION_DENIED / INVALID_PARAMS / NOT_FOUND.
+                if (!settings.isGlobalActionAllowed(command.action) && !settings.hasAnyPerAppAllow(command.action)) {
+                    val decision = settings.evaluateActionPolicy(command.action, null)
+                    return ActionResult.Failure("ACTION_DISABLED", decision.reason)
+                }
+            }
         }
 
         return try {

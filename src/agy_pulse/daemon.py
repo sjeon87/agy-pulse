@@ -340,11 +340,24 @@ class PulseDaemon:
             if not res.get("ok"):
                 return f"📱 기기 오류: {res.get('error') or res.get('error_code')}"
             data = res.get("data") or {}
+            ap = data.get("action_policies")
+            if isinstance(ap, dict):
+                act_desc = (
+                    f"답장 {'ON' if ap.get('reply') else 'OFF'} · "
+                    f"삭제 {'ON' if ap.get('dismiss') else 'OFF'} · "
+                    f"열기 {'ON' if ap.get('open') else 'OFF'}"
+                )
+                overrides = int(ap.get("per_app_overrides") or 0)
+                if overrides > 0:
+                    act_desc += f" (앱별 예외 {overrides}개)"
+            else:
+                act_desc = "허용" if data.get("actions_enabled") else "읽기 전용"
             return (
                 f"📱 {res['device_name']} 실시간 상태\n"
                 f"• 배터리: {data.get('battery_pct', '?')}% ({'충전 중' if data.get('is_charging') else '배터리'})\n"
                 f"• 네트워크: {data.get('network_type', '?')} | 화면: {'ON' if data.get('screen_on') else 'OFF'} | 벨소리: {data.get('ringer_mode', '?')}\n"
-                f"• 알림 리스너: {'연결됨' if data.get('notification_listener_connected') else '미연결'} | 원격 행동: {'허용' if data.get('actions_enabled') else '읽기 전용'}"
+                f"• 알림 리스너: {'연결됨' if data.get('notification_listener_connected') else '미연결'}\n"
+                f"• 원격 행동: {act_desc}"
             )
 
         if sub in ("notifs", "notifications"):

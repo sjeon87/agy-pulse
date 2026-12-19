@@ -2,6 +2,7 @@ package com.agypulse.companion.action
 
 import android.os.Build
 import com.agypulse.companion.BuildConfig
+import com.agypulse.companion.data.ActionPermissionKeys
 import com.agypulse.companion.protocol.CapabilitySpec
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -34,6 +35,15 @@ class DeviceStatusAction : ActionHandler {
             put("ringer_mode", snap.ringerMode)
             put("notification_listener_connected", snap.notificationListenerConnected)
             put("actions_enabled", snap.actionsEnabled)
+            put(
+                "action_policies",
+                buildJsonObject {
+                    put("reply", s.isGlobalActionAllowed(ActionPermissionKeys.REPLY))
+                    put("dismiss", s.isGlobalActionAllowed(ActionPermissionKeys.DISMISS))
+                    put("open", s.isGlobalActionAllowed(ActionPermissionKeys.OPEN))
+                    put("per_app_overrides", s.customOverrideAppCount())
+                },
+            )
             put("active_notification_count", snap.activeNotificationCount)
         }
         return ActionResult.Success(data)

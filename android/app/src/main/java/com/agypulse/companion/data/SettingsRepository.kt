@@ -2,9 +2,13 @@ package com.agypulse.companion.data
 
 import android.content.Context
 import android.os.Build
+import com.agypulse.companion.protocol.PulseJson
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.MapSerializer
+import kotlinx.serialization.builtins.serializer
 import java.util.UUID
 
 enum class PackageFilterMode {
@@ -12,13 +16,56 @@ enum class PackageFilterMode {
     ALLOWLIST,
 }
 
+@Serializable
+enum class ActionPolicyMode {
+    INHERIT,
+    ALLOW,
+    DENY,
+}
+
+object ActionPermissionKeys {
+    const val REPLY = "notification.reply"
+    const val DISMISS = "notification.dismiss"
+    const val OPEN = "notification.open"
+
+    val ALL: List<String> = listOf(REPLY, DISMISS, OPEN)
+
+    fun displayLabel(action: String): String = when (action) {
+        REPLY -> "답장"
+        DISMISS -> "삭제"
+        OPEN -> "열기"
+        else -> action
+    }
+
+    fun fullTitle(action: String): String = when (action) {
+        REPLY -> "알림 인라인 답장"
+        DISMISS -> "알림 닫기 · 삭제"
+        OPEN -> "알림 · 앱 열기"
+        else -> action
+    }
+
+    fun description(action: String): String = when (action) {
+        REPLY -> "카카오톡·슬랙·문자 등 답장 가능한 알림에 원격으로 답장 전송"
+        DISMISS -> "상태바의 일반 알림을 원격으로 닫거나 정리"
+        OPEN -> "알림을 탭한 것처럼 해당 앱/화면으로 이동"
+        else -> "원격 행동 실행"
+    }
+}
+
+data class ActionPolicyDecision(
+    val allowed: Boolean,
+    val source: String, // "global" | "app:<pkg>"
+    val reason: String,
+)
+
 data class BridgeSettings(
     val serverUrl: String = "ws://100.64.0.1:8766/ws",
     val authToken: String = "",
     val deviceId: String = "",
     val deviceName: String = "",
     val bridgeEnabled: Boolean = false,
-    val allowRemoteActions: Boolean = false,
+    val globalActionPolicies: Map<String, Boolean> = DEFAULT_GLOBAL_ACTION_POLICIES,
+    val perAppActionPolicies: Map<String, Map<String, ActionPolicyMode>> = emptyMap(),
     val filterMode: PackageFilterMode = PackageFilterMode.BLOCKLIST,
     val filteredPackages: Set<String> = DEFAULT_BLOCKED_PACKAGES,
     val ignoreOngoing: Boolean = true,
@@ -30,6 +77,86 @@ data class BridgeSettings(
     val receiveProactiveAlerts: Boolean = true,
     val lastSyncedChatSeq: Long = 0L,
 ) {
+    /** True if any mutating action is enabled globally or via a per-app ALLOW override. */
+    val allowRemoteActions: Boolean
+        get() = globalActionPolicies.values.any { it } ||
+            perAppActionPolicies.values.any { m -> m.values.any { it == ActionPolicyMode.ALLOW } }
+
+    fun isGlobalActionAllowed(actionName: String): Boolean =
+        globalActionPolicies[actionName] == true
+
+    fun hasAnyPerAppAllow(actionName: String): Boolean =
+        perAppActionPolicies.values.any { it[actionName] == ActionPolicyMode.ALLOW }
+
+    fun perAppPolicy(packageName: String, actionName: String): ActionPolicyMode =
+        perAppActionPolicies[packageName]?.get(actionName) ?: ActionPolicyMode.INHERIT
+
+    fun hasCustomAppOverrides(packageName: String): Boolean =
+        perAppActionPolicies[packageName]?.values?.any { it != ActionPolicyMode.INHERIT } == true
+
+    fun customOverrideAppCount(): Int =
+        perAppActionPolicies.count { (_, actions) -> actions.values.any { it != ActionPolicyMode.INHERIT } }
+
+    fun evaluateActionPolicy(actionName: String, targetPackageName: String? = null): ActionPolicyDecision {
+        val label = ActionPermissionKeys.fullTitle(actionName)
+        if (!targetPackageName.isNullOrBlank()) {
+            when (perAppPolicy(targetPackageName, actionName)) {
+                ActionPolicyMode.ALLOW -> return ActionPolicyDecision(
+                    allowed = true,
+                    source = "app:$targetPackageName",
+                    reason = "앱($targetPackageName) 개별 정책으로 '$label' 허용됨",
+                )
+
+                ActionPolicyMode.DENY -> return ActionPolicyDecision(
+                    allowed = false,
+                    source = "app:$targetPackageName",
+                    reason = "앱($targetPackageName) 개별 보안 설정에서 '$label' 행동이 차단되었습니다.",
+                )
+
+                ActionPolicyMode.INHERIT -> Unit
+            }
+        }
+
+        return if (isGlobalActionAllowed(actionName)) {
+            ActionPolicyDecision(
+                allowed = true,
+                source = "global",
+                reason = "전역 보안 설정으로 '$label' 허용됨",
+            )
+        } else {
+            ActionPolicyDecision(
+                allowed = false,
+                source = "global",
+                reason = "전역 보안 설정에서 '$label' ($actionName) 행동이 비활성화되어 있습니다.",
+            )
+        }
+    }
+
+    fun withGlobalAction(actionName: String, allowed: Boolean): BridgeSettings {
+        val next = globalActionPolicies.toMutableMap()
+        next[actionName] = allowed
+        return copy(globalActionPolicies = next)
+    }
+
+    fun withPerAppAction(packageName: String, actionName: String, mode: ActionPolicyMode): BridgeSettings {
+        val outer = perAppActionPolicies.mapValues { it.value.toMutableMap() }.toMutableMap()
+        val inner = outer.getOrPut(packageName) { mutableMapOf() }
+        if (mode == ActionPolicyMode.INHERIT) {
+            inner.remove(actionName)
+            if (inner.isEmpty()) outer.remove(packageName)
+        } else {
+            inner[actionName] = mode
+        }
+        return copy(perAppActionPolicies = outer)
+    }
+
+    fun clearPerAppActions(packageName: String): BridgeSettings {
+        if (packageName !in perAppActionPolicies) return this
+        val outer = perAppActionPolicies.toMutableMap()
+        outer.remove(packageName)
+        return copy(perAppActionPolicies = outer)
+    }
+
     fun shouldForwardPackage(packageName: String): Boolean {
         if (packageName.isBlank()) return false
         if (packageName == SELF_PACKAGE) return false
@@ -68,6 +195,12 @@ data class BridgeSettings(
 
     companion object {
         const val SELF_PACKAGE = "com.agypulse.companion"
+
+        val DEFAULT_GLOBAL_ACTION_POLICIES: Map<String, Boolean> = mapOf(
+            ActionPermissionKeys.REPLY to false,
+            ActionPermissionKeys.DISMISS to false,
+            ActionPermissionKeys.OPEN to false,
+        )
 
         val DEFAULT_BLOCKED_PACKAGES: Set<String> = setOf(
             SELF_PACKAGE,
@@ -113,13 +246,47 @@ class SettingsRepository(context: Context) {
             ?.toSet()
             ?: BridgeSettings.DEFAULT_BLOCKED_PACKAGES
 
+        val legacyAllowAll = prefs.getBoolean(KEY_LEGACY_ALLOW_REMOTE_ACTIONS, false)
+        val globalPoliciesJson = prefs.getString(KEY_GLOBAL_ACTION_POLICIES, null)
+        val globalPolicies: Map<String, Boolean> = if (globalPoliciesJson != null) {
+            val decoded = runCatching {
+                PulseJson.decodeFromString(
+                    MapSerializer(String.serializer(), Boolean.serializer()),
+                    globalPoliciesJson,
+                )
+            }.getOrDefault(emptyMap())
+            BridgeSettings.DEFAULT_GLOBAL_ACTION_POLICIES + decoded
+        } else {
+            mapOf(
+                ActionPermissionKeys.REPLY to legacyAllowAll,
+                ActionPermissionKeys.DISMISS to legacyAllowAll,
+                ActionPermissionKeys.OPEN to legacyAllowAll,
+            )
+        }
+
+        val perAppJson = prefs.getString(KEY_PER_APP_ACTION_POLICIES, null)
+        val perAppPolicies: Map<String, Map<String, ActionPolicyMode>> = if (perAppJson != null) {
+            runCatching {
+                PulseJson.decodeFromString(
+                    MapSerializer(
+                        String.serializer(),
+                        MapSerializer(String.serializer(), ActionPolicyMode.serializer()),
+                    ),
+                    perAppJson,
+                )
+            }.getOrDefault(emptyMap())
+        } else {
+            emptyMap()
+        }
+
         return BridgeSettings(
             serverUrl = prefs.getString(KEY_SERVER_URL, "ws://100.64.0.1:8766/ws").orEmpty(),
             authToken = prefs.getString(KEY_AUTH_TOKEN, "").orEmpty(),
             deviceId = deviceId,
             deviceName = prefs.getString(KEY_DEVICE_NAME, defaultName).orEmpty().ifBlank { defaultName },
             bridgeEnabled = prefs.getBoolean(KEY_BRIDGE_ENABLED, false),
-            allowRemoteActions = prefs.getBoolean(KEY_ALLOW_REMOTE_ACTIONS, false),
+            globalActionPolicies = globalPolicies,
+            perAppActionPolicies = perAppPolicies,
             filterMode = filterMode,
             filteredPackages = storedPkgs,
             ignoreOngoing = prefs.getBoolean(KEY_IGNORE_ONGOING, true),
@@ -145,13 +312,26 @@ class SettingsRepository(context: Context) {
     }
 
     private fun save(s: BridgeSettings) {
+        val globalJson = PulseJson.encodeToString(
+            MapSerializer(String.serializer(), Boolean.serializer()),
+            s.globalActionPolicies,
+        )
+        val perAppJson = PulseJson.encodeToString(
+            MapSerializer(
+                String.serializer(),
+                MapSerializer(String.serializer(), ActionPolicyMode.serializer()),
+            ),
+            s.perAppActionPolicies,
+        )
         prefs.edit()
             .putString(KEY_SERVER_URL, s.serverUrl.trim())
             .putString(KEY_AUTH_TOKEN, s.authToken.trim())
             .putString(KEY_DEVICE_ID, s.deviceId.trim())
             .putString(KEY_DEVICE_NAME, s.deviceName.trim())
             .putBoolean(KEY_BRIDGE_ENABLED, s.bridgeEnabled)
-            .putBoolean(KEY_ALLOW_REMOTE_ACTIONS, s.allowRemoteActions)
+            .putBoolean(KEY_LEGACY_ALLOW_REMOTE_ACTIONS, s.allowRemoteActions)
+            .putString(KEY_GLOBAL_ACTION_POLICIES, globalJson)
+            .putString(KEY_PER_APP_ACTION_POLICIES, perAppJson)
             .putString(KEY_FILTER_MODE, s.filterMode.name)
             .putStringSet(KEY_FILTERED_PACKAGES, s.filteredPackages)
             .putBoolean(KEY_IGNORE_ONGOING, s.ignoreOngoing)
@@ -172,7 +352,9 @@ class SettingsRepository(context: Context) {
         private const val KEY_DEVICE_ID = "device_id"
         private const val KEY_DEVICE_NAME = "device_name"
         private const val KEY_BRIDGE_ENABLED = "bridge_enabled"
-        private const val KEY_ALLOW_REMOTE_ACTIONS = "allow_remote_actions"
+        private const val KEY_LEGACY_ALLOW_REMOTE_ACTIONS = "allow_remote_actions"
+        private const val KEY_GLOBAL_ACTION_POLICIES = "global_action_policies_json"
+        private const val KEY_PER_APP_ACTION_POLICIES = "per_app_action_policies_json"
         private const val KEY_FILTER_MODE = "filter_mode"
         private const val KEY_FILTERED_PACKAGES = "filtered_packages"
         private const val KEY_IGNORE_ONGOING = "ignore_ongoing"

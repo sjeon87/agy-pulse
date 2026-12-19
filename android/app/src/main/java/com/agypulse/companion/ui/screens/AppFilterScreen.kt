@@ -1,28 +1,44 @@
 package com.agypulse.companion.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material3.Card
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.FilterChip
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -30,12 +46,26 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.agypulse.companion.data.ActionPermissionKeys
+import com.agypulse.companion.data.ActionPolicyMode
 import com.agypulse.companion.data.BridgeSettings
 import com.agypulse.companion.data.PackageFilterMode
 import com.agypulse.companion.ui.InstalledAppInfo
+import com.agypulse.companion.ui.components.AppIconAvatar
+import com.agypulse.companion.ui.components.PulseBadge
+import com.agypulse.companion.ui.components.PulseCard
+import com.agypulse.companion.ui.components.PulseSwitch
+import com.agypulse.companion.ui.components.TriStatePolicySelector
+import com.agypulse.companion.ui.components.actionIconFor
+import com.agypulse.companion.ui.theme.PulseThemeColors
 
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun AppFilterScreen(
     settings: BridgeSettings,
@@ -43,130 +73,472 @@ fun AppFilterScreen(
     loadingApps: Boolean,
     onSetFilterMode: (PackageFilterMode) -> Unit,
     onTogglePackage: (String) -> Unit,
+    onSetPerAppAction: (packageName: String, actionName: String, mode: ActionPolicyMode) -> Unit,
+    onClearPerAppActions: (packageName: String) -> Unit,
     onUpdateSettings: ((BridgeSettings) -> BridgeSettings) -> Unit,
 ) {
+    val c = PulseThemeColors
     var query by remember { mutableStateOf("") }
     var showSystemApps by remember { mutableStateOf(false) }
+    var onlyOverrides by remember { mutableStateOf(false) }
+    var showFilterOptions by remember { mutableStateOf(false) }
+    var selectedApp by remember { mutableStateOf<InstalledAppInfo?>(null) }
 
-    val filtered = remember(installedApps, query, showSystemApps, settings.filteredPackages) {
+    val overrideCount = settings.customOverrideAppCount()
+
+    val filtered = remember(installedApps, query, showSystemApps, onlyOverrides, settings.filteredPackages, settings.perAppActionPolicies) {
         val q = query.trim().lowercase()
-        installedApps.filter { app ->
-            val includeSys = showSystemApps || !app.isSystemApp || app.packageName in settings.filteredPackages
-            val matchesQuery = q.isEmpty() ||
-                app.label.lowercase().contains(q) ||
-                app.packageName.lowercase().contains(q)
-            includeSys && matchesQuery
-        }
+        installedApps
+            .filter { app ->
+                val hasOverride = settings.hasCustomAppOverrides(app.packageName)
+                val includeSys = showSystemApps || !app.isSystemApp || hasOverride || app.packageName in settings.filteredPackages
+                val matchesOverride = !onlyOverrides || hasOverride
+                val matchesQuery = q.isEmpty() ||
+                    app.label.lowercase().contains(q) ||
+                    app.packageName.lowercase().contains(q)
+                includeSys && matchesOverride && matchesQuery
+            }
+            .sortedWith(
+                compareByDescending<InstalledAppInfo> { settings.hasCustomAppOverrides(it.packageName) }
+                    .thenBy { it.isSystemApp }
+                    .thenBy { it.label.lowercase() },
+            )
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .background(c.bg)
             .padding(horizontal = 16.dp),
     ) {
-        Spacer(Modifier.height(4.dp))
+        Spacer(Modifier.height(14.dp))
 
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("알림 필터링 모드", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(
-                        selected = settings.filterMode == PackageFilterMode.BLOCKLIST,
-                        onClick = { onSetFilterMode(PackageFilterMode.BLOCKLIST) },
-                        label = { Text("차단 목록 (체크한 앱 제외)") },
-                    )
-                    FilterChip(
-                        selected = settings.filterMode == PackageFilterMode.ALLOWLIST,
-                        onClick = { onSetFilterMode(PackageFilterMode.ALLOWLIST) },
-                        label = { Text("허용 목록 (체크한 앱만)") },
+        // Header
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column {
+                Text(
+                    text = "앱 권한 · 필터",
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = c.textPrimary,
+                )
+                Text(
+                    text = "앱을 탭해 답장·삭제·열기 개별 보안 설정",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = c.textMuted,
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (overrideCount > 0) {
+                    PulseBadge(
+                        text = "예외 ${overrideCount}개",
+                        textColor = c.accent,
+                        bgColor = c.accentSoft,
+                        borderColor = c.accentBorder,
                     )
                 }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                Surface(
+                    color = if (showFilterOptions) c.accentSoft else c.surface,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, if (showFilterOptions) c.accentBorder else c.border),
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { showFilterOptions = !showFilterOptions },
                 ) {
-                    Text("진행 중(Ongoing) 알림 무시", style = MaterialTheme.typography.bodyMedium)
-                    Switch(
-                        checked = settings.ignoreOngoing,
-                        onCheckedChange = { checked -> onUpdateSettings { it.copy(ignoreOngoing = checked) } },
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            Icons.Default.Tune,
+                            contentDescription = "필터 규칙",
+                            tint = if (showFilterOptions) c.accent else c.textSecondary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        // Collapsible Notification Filter Rules
+        AnimatedVisibility(visible = showFilterOptions) {
+            Column {
+                PulseCard(cornerRadius = 18.dp, contentPadding = 14.dp) {
+                    Text(
+                        text = "알림 수집 필터 방식",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = c.textPrimary,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(c.surfaceSubtle)
+                            .border(1.dp, c.border, RoundedCornerShape(12.dp))
+                            .padding(3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        listOf(
+                            PackageFilterMode.BLOCKLIST to "차단 목록 (기본 전체 허용)",
+                            PackageFilterMode.ALLOWLIST to "허용 목록 (선택 앱만)",
+                        ).forEach { (mode, label) ->
+                            val active = settings.filterMode == mode
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(if (active) c.accentSoft else c.surfaceSubtle)
+                                    .then(
+                                        if (active) Modifier.border(1.dp, c.accentBorder, RoundedCornerShape(9.dp))
+                                        else Modifier,
+                                    )
+                                    .clickable { onSetFilterMode(mode) }
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (active) c.accent else c.textMuted,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("진행 중(Ongoing) 알림 무시", style = MaterialTheme.typography.bodySmall, color = c.textPrimary)
+                        PulseSwitch(
+                            checked = settings.ignoreOngoing,
+                            onCheckedChange = { checked -> onUpdateSettings { it.copy(ignoreOngoing = checked) } },
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("그룹 요약(Summary) 알림 무시", style = MaterialTheme.typography.bodySmall, color = c.textPrimary)
+                        PulseSwitch(
+                            checked = settings.ignoreGroupSummary,
+                            onCheckedChange = { checked -> onUpdateSettings { it.copy(ignoreGroupSummary = checked) } },
+                        )
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+            }
+        }
+
+        // Sleek Search Bar
+        Surface(
+            color = c.surface,
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, c.border),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Default.Search, contentDescription = null, tint = c.textMuted, modifier = Modifier.size(19.dp))
+                Spacer(Modifier.width(8.dp))
+                Box(modifier = Modifier.weight(1f)) {
+                    if (query.isEmpty()) {
+                        Text("앱 이름 또는 패키지 검색", style = MaterialTheme.typography.bodyMedium, color = c.textMuted)
+                    }
+                    BasicTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = c.textPrimary),
+                        cursorBrush = SolidColor(c.accent),
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("그룹 요약(Summary) 알림 무시", style = MaterialTheme.typography.bodyMedium)
-                    Switch(
-                        checked = settings.ignoreGroupSummary,
-                        onCheckedChange = { checked -> onUpdateSettings { it.copy(ignoreGroupSummary = checked) } },
-                    )
+                if (query.isNotEmpty()) {
+                    IconButton(onClick = { query = "" }, modifier = Modifier.size(22.dp)) {
+                        Icon(Icons.Default.Close, contentDescription = "지우기", tint = c.textMuted, modifier = Modifier.size(16.dp))
+                    }
                 }
             }
         }
 
         Spacer(Modifier.height(10.dp))
 
-        OutlinedTextField(
-            value = query,
-            onValueChange = { query = it },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-            leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-            placeholder = { Text("앱 이름 또는 패키지 검색") },
-        )
-
+        // Filter Chips Row
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 4.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                text = "선택됨 ${settings.filteredPackages.size}개 / 표시 ${filtered.size}개",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            SelectablePill(
+                label = "전체 (${filtered.size})",
+                selected = !onlyOverrides,
+                onClick = { onlyOverrides = false },
             )
-            FilterChip(
+            SelectablePill(
+                label = "행동 예외 ($overrideCount)",
+                selected = onlyOverrides,
+                onClick = { onlyOverrides = true },
+            )
+            Spacer(Modifier.weight(1f))
+            SelectablePill(
+                label = "시스템 앱",
                 selected = showSystemApps,
                 onClick = { showSystemApps = !showSystemApps },
-                label = { Text("시스템 앱 표시") },
             )
         }
 
+        Spacer(Modifier.height(10.dp))
+
         if (loadingApps) {
-            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            LinearProgressIndicator(
+                modifier = Modifier.fillMaxWidth(),
+                color = c.accent,
+                trackColor = c.surfaceElevated,
+            )
+            Spacer(Modifier.height(8.dp))
         }
 
-        LazyColumn(modifier = Modifier.weight(1f)) {
+        // Installed Apps List
+        LazyColumn(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            contentPadding = PaddingValues(bottom = 14.dp),
+        ) {
             items(filtered, key = { it.packageName }) { app ->
-                val checked = app.packageName in settings.filteredPackages
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { onTogglePackage(app.packageName) }
-                        .padding(vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                val forwardingEnabled = settings.shouldForwardPackage(app.packageName)
+                val overrides = settings.perAppActionPolicies[app.packageName].orEmpty()
+
+                PulseCard(
+                    cornerRadius = 16.dp,
+                    contentPadding = 12.dp,
+                    borderColor = if (overrides.isNotEmpty()) c.accentBorder else c.border,
+                    onClick = { selectedApp = app },
                 ) {
-                    Checkbox(
-                        checked = checked,
-                        onCheckedChange = { onTogglePackage(app.packageName) },
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(app.label, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                        Text(
-                            app.packageName,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        AppIconAvatar(packageName = app.packageName, label = app.label, size = 40.dp)
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = app.label,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = c.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = app.packageName,
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                color = c.textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (overrides.isNotEmpty()) {
+                                Spacer(Modifier.height(6.dp))
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    ActionPermissionKeys.ALL.forEach { act ->
+                                        val mode = overrides[act]
+                                        if (mode == ActionPolicyMode.ALLOW || mode == ActionPolicyMode.DENY) {
+                                            val lbl = ActionPermissionKeys.displayLabel(act)
+                                            val isAllow = mode == ActionPolicyMode.ALLOW
+                                            PulseBadge(
+                                                text = if (isAllow) "$lbl 허용" else "$lbl 차단",
+                                                textColor = if (isAllow) c.emerald else c.crimson,
+                                                bgColor = if (isAllow) c.emeraldSoft else c.crimsonSoft,
+                                                borderColor = if (isAllow) c.emeraldBorder else c.crimsonBorder,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        PulseSwitch(
+                            checked = forwardingEnabled,
+                            onCheckedChange = { onTogglePackage(app.packageName) },
+                            accentColor = c.accent,
                         )
                     }
                 }
-                HorizontalDivider()
             }
         }
+    }
+
+    // Per-App Action Security Bottom Sheet
+    val targetApp = selectedApp
+    if (targetApp != null) {
+        ModalBottomSheet(
+            onDismissRequest = { selectedApp = null },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = c.surface,
+            contentColor = c.textPrimary,
+            shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        ) {
+            val forwarding = settings.shouldForwardPackage(targetApp.packageName)
+            val hasOverrides = settings.hasCustomAppOverrides(targetApp.packageName)
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    AppIconAvatar(packageName = targetApp.packageName, label = targetApp.label, size = 46.dp)
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = targetApp.label,
+                            style = MaterialTheme.typography.titleLarge,
+                            color = c.textPrimary,
+                        )
+                        Text(
+                            text = targetApp.packageName,
+                            style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                            color = c.textMuted,
+                        )
+                    }
+                }
+
+                // Notification Forwarding toggle
+                PulseCard(containerColor = c.surfaceSubtle, cornerRadius = 16.dp, contentPadding = 12.dp) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("알림 센서 전달", style = MaterialTheme.typography.titleSmall, color = c.textPrimary)
+                            Text(
+                                text = if (forwarding) "이 앱의 알림을 agy-pulse로 전달합니다" else "이 앱의 알림을 무시합니다",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = c.textSecondary,
+                            )
+                        }
+                        PulseSwitch(
+                            checked = forwarding,
+                            onCheckedChange = { onTogglePackage(targetApp.packageName) },
+                            accentColor = c.accent,
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = c.border)
+
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        text = "앱별 행동 · 도구 지시 보안",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = c.textPrimary,
+                    )
+                    ActionPermissionKeys.ALL.forEach { actionKey ->
+                        val mode = settings.perAppPolicy(targetApp.packageName, actionKey)
+                        val globalAllowed = settings.isGlobalActionAllowed(actionKey)
+                        val decision = settings.evaluateActionPolicy(actionKey, targetApp.packageName)
+
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = actionIconFor(actionKey),
+                                        contentDescription = null,
+                                        tint = if (decision.allowed) c.emerald else c.textMuted,
+                                        modifier = Modifier.size(17.dp),
+                                    )
+                                    Spacer(Modifier.width(7.dp))
+                                    Text(
+                                        text = ActionPermissionKeys.fullTitle(actionKey),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = c.textPrimary,
+                                    )
+                                }
+                                PulseBadge(
+                                    text = if (decision.allowed) "실행 가능" else "차단됨",
+                                    textColor = if (decision.allowed) c.emerald else c.crimson,
+                                    bgColor = if (decision.allowed) c.emeraldSoft else c.crimsonSoft,
+                                )
+                            }
+                            TriStatePolicySelector(
+                                selected = mode,
+                                globalAllowed = globalAllowed,
+                                onSelect = { nextMode ->
+                                    onSetPerAppAction(targetApp.packageName, actionKey, nextMode)
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
+                }
+
+                if (hasOverrides) {
+                    OutlinedButton(
+                        onClick = { onClearPerAppActions(targetApp.packageName) },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(13.dp),
+                        border = BorderStroke(1.dp, c.borderStrong),
+                    ) {
+                        Text("이 앱의 모든 예외 초기화 (전역 따름)", color = c.textSecondary)
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun SelectablePill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val c = PulseThemeColors
+    Surface(
+        color = if (selected) c.accentSoft else c.surface,
+        shape = RoundedCornerShape(999.dp),
+        border = BorderStroke(1.dp, if (selected) c.accentBorder else c.border),
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .clickable(onClick = onClick),
+    ) {
+        Text(
+            text = label,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            style = MaterialTheme.typography.labelMedium,
+            color = if (selected) c.accent else c.textSecondary,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+        )
     }
 }

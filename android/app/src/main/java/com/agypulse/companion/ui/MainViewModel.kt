@@ -14,6 +14,7 @@ import androidx.lifecycle.viewModelScope
 import com.agypulse.companion.AgyPulseApp
 import com.agypulse.companion.bridge.BridgeRuntimeState
 import com.agypulse.companion.bridge.PulseBridgeService
+import com.agypulse.companion.data.ActionPolicyMode
 import com.agypulse.companion.data.BridgeSettings
 import com.agypulse.companion.data.PackageFilterMode
 import com.agypulse.companion.data.db.ActivityLogEntity
@@ -222,6 +223,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setReceiveProactiveAlerts(enabled: Boolean) {
         app.settingsRepository.update { it.copy(receiveProactiveAlerts = enabled) }
         app.bridgeCoordinator.pushProactivePreference(enabled)
+    }
+
+    fun setGlobalActionAllowed(actionName: String, allowed: Boolean) {
+        app.settingsRepository.update { it.withGlobalAction(actionName, allowed) }
+        app.deviceStateMonitor.refresh(forcePush = true)
+    }
+
+    fun setPerAppActionMode(packageName: String, actionName: String, mode: ActionPolicyMode) {
+        app.settingsRepository.update { it.withPerAppAction(packageName, actionName, mode) }
+        app.deviceStateMonitor.refresh(forcePush = true)
+    }
+
+    fun clearPerAppActionOverrides(packageName: String) {
+        app.settingsRepository.update { it.clearPerAppActions(packageName) }
+        app.deviceStateMonitor.refresh(forcePush = true)
     }
 
     fun setBridgeEnabled(enabled: Boolean) {
