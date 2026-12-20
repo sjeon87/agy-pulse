@@ -110,6 +110,7 @@ fun PulseBadge(
             fontWeight = FontWeight.SemiBold,
             color = textColor,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

@@ -311,6 +311,7 @@ class EventRouter:
             trust=ev.trust,
             summary=ev.title,
             reply_chat_id=ev.reply_chat_id,
+            reply_device_id=ev.reply_device_id,
         )
 
         is_android_chat = ev.source == "android_chat"
@@ -455,6 +456,7 @@ class EventRouter:
             trust=TrustLevel.TRUSTED,
             summary="다이제스트 브리핑",
             reply_chat_id=reply_chat_id,
+            reply_device_id=reply_device_id,
         )
         res = await self.main_pipe.send_turn(prompt, turn_context=ctx)
         if res.status == "SUCCESS" and not is_silent_response(res.response):

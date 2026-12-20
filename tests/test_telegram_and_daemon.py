@@ -179,3 +179,106 @@ def test_telegram_always_allow_card_callback_and_cli_allowlist(tmp_path: Path, m
             daemon.store.close()
 
     asyncio.run(_run())
+
+
+def test_android_typing_cleared_after_non_android_approval_and_multi_device(tmp_path: Path, monkeypatch) -> None:
+    from agy_pulse.types import ActiveTurnContext, ApprovalRequest, TrustLevel
+
+    async def _run() -> None:
+        cfg = PulseConfig(home_dir=tmp_path / "pulse")
+        cfg.telegram.enabled = False
+        cfg.android.enabled = True
+        daemon = PulseDaemon(cfg)
+
+        typing_calls: list[tuple[bool, str, str | None]] = []
+        resolved_cards: list[tuple[str, bool, str]] = []
+
+        async def _fake_send_typing(active: bool, label: str = "", *, device_id: str | None = None) -> None:
+            typing_calls.append((active, label, device_id))
+
+        async def _fake_broadcast_req(req: ApprovalRequest) -> None:
+            pass
+
+        async def _fake_broadcast_res(req: ApprovalRequest, approved: bool, reason: str) -> None:
+            resolved_cards.append((req.id, approved, reason))
+
+        monkeypatch.setattr(daemon.android_sensor, "send_typing", _fake_send_typing)
+        monkeypatch.setattr(daemon.android_sensor, "broadcast_approval_request", _fake_broadcast_req)
+        monkeypatch.setattr(daemon.android_sensor, "broadcast_approval_resolved", _fake_broadcast_res)
+
+        def _make_req(req_id: str, source: str) -> ApprovalRequest:
+            return ApprovalRequest(
+                id=req_id,
+                lane="main",
+                tool_name="run_command",
+                tool_args={"CommandLine": "agy usage"},
+                summary="run_command: agy usage",
+                reason="requires approval",
+                turn_source=source,
+                turn_trust=TrustLevel.TRUSTED,
+            )
+
+        try:
+            # 1) Telegram turn: request shows waiting indicator, resolution clears it.
+            daemon.main_pipe.active_turn = ActiveTurnContext(
+                lane="main",
+                turn_id="t_tg",
+                source="telegram",
+                kind="telegram.message",
+                trust=TrustLevel.TRUSTED,
+                summary="tg msg",
+                reply_chat_id="1001",
+            )
+            req_tg = _make_req("apr_tg_1", "telegram")
+            await daemon._on_approval_request(req_tg)
+            assert typing_calls[-1] == (True, "도구 승인 대기 중…", None)
+
+            await daemon._on_approval_resolved(req_tg, True, "승인 (telegram:1)")
+            assert typing_calls[-1] == (False, "", None)
+
+            # 2) Concurrent pending approvals: stays waiting until the last pending one resolves.
+            req_extra = _make_req("apr_tg_2", "telegram")
+            loop = asyncio.get_running_loop()
+            daemon.hook_server._pending[req_extra.id] = (req_extra, loop.create_future())
+            typing_calls.clear()
+            await daemon._on_approval_resolved(req_tg, True, "승인")
+            assert typing_calls[-1] == (True, "도구 승인 대기 중…", None)
+
+            daemon.hook_server._pending.pop(req_extra.id, None)
+            await daemon._on_approval_resolved(req_extra, True, "승인")
+            assert typing_calls[-1] == (False, "", None)
+
+            # 3) Android turn with 2 connected devices: restores thinking only on originating device and clears peer.
+            monkeypatch.setattr(
+                daemon.android_sensor,
+                "connected_devices_summary",
+                lambda: [{"device_id": "dev-a"}, {"device_id": "dev-b"}],
+            )
+            daemon.main_pipe.active_turn = ActiveTurnContext(
+                lane="main",
+                turn_id="t_and",
+                source="android_chat",
+                kind="android_chat.message",
+                trust=TrustLevel.TRUSTED,
+                summary="android msg",
+                reply_device_id="dev-a",
+            )
+            typing_calls.clear()
+            req_and = _make_req("apr_and_1", "android_chat")
+            await daemon._on_approval_resolved(req_and, True, "승인")
+            assert (True, "생각 중…", "dev-a") in typing_calls
+            assert (False, "", "dev-b") in typing_calls
+
+            # 4) /cancel rejects any pending approvals and clears typing indicator.
+            fut = loop.create_future()
+            req_cancel = _make_req("apr_cancel_1", "telegram")
+            daemon.hook_server._pending[req_cancel.id] = (req_cancel, fut)
+            typing_calls.clear()
+            reply = await daemon.handle_telegram_command("1001", "/cancel", "")
+            assert reply and "중단" in reply
+            assert fut.done() and fut.result()[0] is False
+            assert typing_calls[-1] == (False, "", None)
+        finally:
+            daemon.store.close()
+
+    asyncio.run(_run())

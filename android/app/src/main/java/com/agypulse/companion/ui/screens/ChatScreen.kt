@@ -815,10 +815,26 @@ private fun ApprovalCardItem(
             }
         }
 
-        if (msg.approvalReason.isNotBlank()) {
+        if (isPending) {
+            if (msg.approvalReason.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "${msg.approvalReason} · 출처 ${msg.source}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = c.textSecondary,
+                )
+            } else if (msg.source.isNotBlank()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "출처 ${msg.source}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = c.textSecondary,
+                )
+            }
+        } else if (msg.approvalReason.isNotBlank()) {
             Spacer(Modifier.height(6.dp))
             Text(
-                text = "${msg.approvalReason} · 출처 ${msg.source}",
+                text = msg.approvalReason,
                 style = MaterialTheme.typography.labelMedium,
                 color = c.textSecondary,
             )
@@ -886,12 +902,24 @@ private fun ApprovalCardItem(
             }
         } else {
             val statusText = if (msg.status == "approved") "승인됨" else "거절됨"
-            PulseBadge(
-                text = "$statusText${if (msg.approvalReason.isNotBlank()) " · ${msg.approvalReason}" else ""}",
-                textColor = if (msg.status == "approved") c.emerald else c.textSecondary,
-                bgColor = if (msg.status == "approved") c.emeraldSoft else c.surfaceElevated,
-                borderColor = if (msg.status == "approved") c.emeraldBorder else c.border,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                PulseBadge(
+                    text = statusText,
+                    textColor = if (msg.status == "approved") c.emerald else c.textSecondary,
+                    bgColor = if (msg.status == "approved") c.emeraldSoft else c.surfaceElevated,
+                    borderColor = if (msg.status == "approved") c.emeraldBorder else c.border,
+                )
+                if (msg.source.isNotBlank()) {
+                    Text(
+                        text = "출처 ${msg.source}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = c.textMuted,
+                    )
+                }
+            }
         }
     }
 }

@@ -167,6 +167,24 @@ class PulseDaemon:
             except Exception as exc:
                 log.warning("Failed to broadcast Android approval card: %s", exc)
 
+    async def _sync_android_typing_after_approval(self) -> None:
+        if self.hook_server.pending_requests:
+            await self.android_sensor.send_typing(True, "도구 승인 대기 중…")
+            return
+        turn = self.main_pipe.active_turn
+        if turn is not None and turn.source == "android_chat":
+            connected_ids = [d["device_id"] for d in self.android_sensor.connected_devices_summary()]
+            if turn.reply_device_id and connected_ids:
+                for dev_id in connected_ids:
+                    if dev_id == turn.reply_device_id:
+                        await self.android_sensor.send_typing(True, "생각 중…", device_id=dev_id)
+                    else:
+                        await self.android_sensor.send_typing(False, "", device_id=dev_id)
+            else:
+                await self.android_sensor.send_typing(True, "생각 중…", device_id=turn.reply_device_id)
+        else:
+            await self.android_sensor.send_typing(False, "")
+
     async def _on_approval_resolved(self, req: ApprovalRequest, approved: bool, reason: str) -> None:
         if self.cfg.telegram.enabled:
             try:
@@ -176,8 +194,7 @@ class PulseDaemon:
         if self.cfg.android.enabled:
             try:
                 await self.android_sensor.broadcast_approval_resolved(req, approved, reason)
-                if self.main_pipe.active_turn is not None and self.main_pipe.active_turn.source == "android_chat":
-                    await self.android_sensor.send_typing(True, "생각 중…")
+                await self._sync_android_typing_after_approval()
             except Exception as exc:
                 log.warning("Failed to broadcast Android approval resolution: %s", exc)
 
@@ -347,7 +364,16 @@ class PulseDaemon:
             return await self._handle_android_telegram_command(arg)
 
         if cmd == "/cancel":
+            for pending_req in list(self.hook_server.pending_requests):
+                self.hook_server.resolve_approval(
+                    pending_req.id,
+                    approved=False,
+                    actor="command",
+                    reason="턴 중단 (/cancel)",
+                )
             await self.main_pipe.cancel_active_turn()
+            if self.cfg.android.enabled:
+                await self.android_sensor.send_typing(False, "")
             return "⏹ 현재 메인 파이프 턴을 중단했습니다. 다음 메시지에서 기존 대화를 이어갑니다."
 
         # Unknown slash command -> let agy handle it normally if desired

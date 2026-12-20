@@ -200,14 +200,20 @@ def _canonical_mcp_name(tool_name: str, args: dict[str, Any]) -> str:
     return tool_name
 
 
+def _truncate_summary(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit].rstrip() + "…"
+
+
 def summarize_tool_call(tool_name: str, args: dict[str, Any]) -> str:
     if tool_name in SHELL_TOOLS:
         cmd = normalize_shell_command(args.get("CommandLine") or args.get("command") or "")
-        return f"{tool_name}: {cmd[:240]}"
+        return f"{tool_name}: {_truncate_summary(cmd, 240)}"
     if tool_name in ("call_mcp_tool", "mcpToolCall") or tool_name.startswith("mcp_"):
         canon = _canonical_mcp_name(tool_name, args)
         payload = args.get("Arguments") or args.get("arguments") or args
-        a = json.dumps(payload, ensure_ascii=False)[:180]
+        a = _truncate_summary(json.dumps(payload, ensure_ascii=False), 180)
         return f"mcp({canon}): {a}"
     if tool_name in FILE_WRITE_TOOLS or tool_name in ("read_file", "view_file", "Read"):
         ps = extract_paths(args)
@@ -215,9 +221,7 @@ def summarize_tool_call(tool_name: str, args: dict[str, Any]) -> str:
         if len(ps) > 3:
             target += f" (+{len(ps) - 3})"
         return f"{tool_name}: {target}"
-    compact = json.dumps(args, ensure_ascii=False)
-    if len(compact) > 220:
-        compact = compact[:220] + "…"
+    compact = _truncate_summary(json.dumps(args, ensure_ascii=False), 220)
     return f"{tool_name}: {compact}"
 
 

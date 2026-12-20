@@ -113,6 +113,7 @@ class ActiveTurnContext:
     trust: TrustLevel
     summary: str
     reply_chat_id: str | None = None
+    reply_device_id: str | None = None
     started_at: datetime = field(default_factory=utc_now)
 
 

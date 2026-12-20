@@ -9,6 +9,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+import pytest
+
 from agy_pulse.config import PolicyConfig, PulseConfig
 from agy_pulse.hook_server import HookServer
 from agy_pulse.policy import PolicyEngine
@@ -436,6 +438,76 @@ def test_hook_server_reads_fragmented_large_payload_until_eof(tmp_path: Path) ->
             assert "sk-proj-" not in resp["overwriteResult"]
         finally:
             await hook_server.stop()
+            store.close()
+
+    asyncio.run(_run())
+
+
+def test_summarize_tool_call_adds_ellipsis_when_truncated() -> None:
+    from agy_pulse.policy import summarize_tool_call
+
+    short_cmd = "agy usage"
+    assert summarize_tool_call("run_command", {"CommandLine": short_cmd}) == "run_command: agy usage"
+
+    long_cmd = "agy-pulse schedule add " + ("a" * 300)
+    summary = summarize_tool_call("run_command", {"CommandLine": long_cmd})
+    assert summary.startswith("run_command: ")
+    assert summary.endswith("…")
+    assert len(summary) <= len("run_command: ") + 241
+
+    long_mcp = summarize_tool_call("call_mcp_tool", {"ServerName": "srv", "ToolName": "fn", "Arguments": {"x": "b" * 250}})
+    assert long_mcp.startswith("mcp(srv/fn): ")
+    assert long_mcp.endswith("…")
+
+
+def test_hook_server_cancellation_notifies_approval_resolved(tmp_path: Path) -> None:
+    async def _run() -> None:
+        store = PulseStore(tmp_path / "pulse.db")
+        policy = PolicyEngine(
+            PolicyConfig(mode="supervised", approval_timeout_seconds=30),
+            workspace_dir=tmp_path,
+            home_dir=tmp_path,
+            store=store,
+        )
+        requested = asyncio.Event()
+        resolved_events: list[tuple[str, bool, str]] = []
+
+        async def _on_req(req) -> None:
+            requested.set()
+
+        async def _on_res(req, approved: bool, reason: str) -> None:
+            resolved_events.append((req.id, approved, reason))
+
+        turn = ActiveTurnContext(
+            lane="main",
+            turn_id="t_cancel",
+            source="telegram",
+            kind="telegram.message",
+            trust=TrustLevel.TRUSTED,
+            summary="cancel test",
+        )
+        hook_server = HookServer(
+            socket_path=tmp_path / "hook.sock",
+            policy=policy,
+            store=store,
+            get_active_turn=lambda lane: turn,
+            is_kill_switch=lambda: False,
+            on_approval_request=_on_req,
+            on_approval_resolved=_on_res,
+        )
+        try:
+            task = asyncio.create_task(
+                hook_server.evaluate_and_approve("main", "run_command", {"CommandLine": "agy usage"})
+            )
+            await asyncio.wait_for(requested.wait(), timeout=2.0)
+            assert len(hook_server.pending_requests) == 1
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert hook_server.pending_requests == []
+            assert len(resolved_events) == 1
+            assert resolved_events[0][1] is False
+        finally:
             store.close()
 
     asyncio.run(_run())

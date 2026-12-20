@@ -48,6 +48,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 enum class ApprovalSendOutcome {
     SENT,
@@ -73,6 +74,7 @@ class PulseBridgeCoordinator(
     private val chatFlushMutex = Mutex()
     private val running = AtomicBoolean(false)
     private val appInForeground = AtomicBoolean(false)
+    private val typingSeq = AtomicLong(0L)
     private val inFlightEventIds = ConcurrentHashMap.newKeySet<String>()
     private val inFlightChatIds = ConcurrentHashMap.newKeySet<String>()
     private val inFlightApprovalIds = ConcurrentHashMap.newKeySet<String>()
@@ -585,6 +587,7 @@ class PulseBridgeCoordinator(
             }
 
             is IncomingServerFrame.ChatTyping -> {
+                typingSeq.incrementAndGet()
                 _state.update {
                     it.copy(
                         typing = TypingIndicatorState(
@@ -620,6 +623,7 @@ class PulseBridgeCoordinator(
             }
 
             is IncomingServerFrame.ApprovalResolvedFrame -> {
+                val seqAtEvent = typingSeq.get()
                 scope.launch {
                     chatMessageDao.resolveApproval(
                         approvalId = frame.approvalId,
@@ -627,6 +631,15 @@ class PulseBridgeCoordinator(
                         reason = frame.reason,
                     )
                     onCancelApprovalNotification(frame.approvalId)
+                    if (typingSeq.get() == seqAtEvent && chatMessageDao.pendingApprovalCount() == 0) {
+                        _state.update {
+                            if (it.typing.active && it.typing.label.contains("승인")) {
+                                it.copy(typing = TypingIndicatorState())
+                            } else {
+                                it
+                            }
+                        }
+                    }
                 }
             }
 

@@ -32,6 +32,9 @@ interface ChatMessageDao {
     @Query("SELECT COUNT(*) FROM chat_messages WHERE role = 'approval' AND status = 'approval_pending'")
     fun pendingApprovalCountFlow(): Flow<Int>
 
+    @Query("SELECT COUNT(*) FROM chat_messages WHERE role = 'approval' AND status = 'approval_pending'")
+    suspend fun pendingApprovalCount(): Int
+
     @Query(
         """
         DELETE FROM chat_messages

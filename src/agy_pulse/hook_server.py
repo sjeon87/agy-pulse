@@ -273,6 +273,14 @@ class HookServer:
             self._pending.pop(req.id, None)
             approved = False
             reason = f"Approval timed out after {int(self.policy.cfg.approval_timeout_seconds)}s (auto-denied)"
+        except asyncio.CancelledError:
+            self._pending.pop(req.id, None)
+            if self.on_approval_resolved:
+                try:
+                    await asyncio.wait_for(self.on_approval_resolved(req, False, "턴 중단으로 취소됨"), timeout=2.0)
+                except BaseException:
+                    pass
+            raise
         finally:
             self._pending.pop(req.id, None)
             if self.on_wait_end:
