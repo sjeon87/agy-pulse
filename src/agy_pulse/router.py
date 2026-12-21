@@ -172,7 +172,7 @@ def format_digest_prompt(items: list[DigestItem], custom_prompt: str, tz_name: s
     extra = f"\n추가 지시: {custom_prompt}\n" if custom_prompt.strip() else ""
     return (
         f"[정기/요청 브리핑 | {now_local}]\n"
-        f"그동안 트리아지에서 보류된 이벤트들을 바탕으로 텔레그램 브리핑을 작성하세요.{extra}\n"
+        f"그동안 트리아지에서 보류된 이벤트들을 바탕으로 브리핑을 작성하세요.{extra}\n"
         f"필요하다면 `memory/ACTIVE.md`나 오늘 일정도 간단히 반영하세요. 전달할 내용이 전혀 없으면 `[SILENT]`만 출력하세요.\n\n"
         f"<digest_buffer count=\"{len(items)}\">\n{bullet_text}\n</digest_buffer>"
     )
@@ -201,9 +201,29 @@ class EventRouter:
         self._dedupe_cache: dict[str, float] = {}
         self._last_triage_memory_hash: str | None = None
 
-    async def _push_proactive_android(self, *, source: str, kind: str, title: str, text: str) -> None:
+    async def _send_telegram_safe(
+        self,
+        text: str,
+        *,
+        chat_id: str | None = None,
+        reply_to_message_id: int | None = None,
+        source: str = "router",
+    ) -> bool:
+        try:
+            msg_id = await self.telegram.send_message(
+                text,
+                chat_id=chat_id,
+                reply_to_message_id=reply_to_message_id,
+            )
+            return msg_id is not None
+        except Exception as exc:
+            log.warning("Failed to send Telegram message (%s): %s", source, exc)
+            self.store.audit("telegram.send_error", source, str(exc)[:300])
+            return False
+
+    async def _push_proactive_android(self, *, source: str, kind: str, title: str, text: str) -> bool:
         if self.android_sensor is None or not self.cfg.android.enabled or not self.cfg.android.push_proactive_to_android:
-            return
+            return False
         try:
             await self.android_sensor.publish_chat_message(
                 role="proactive",
@@ -213,8 +233,10 @@ class EventRouter:
                 text=text,
                 is_proactive=True,
             )
+            return True
         except Exception as exc:
-            log.debug("Failed to push proactive alert to Android: %s", exc)
+            log.warning("Failed to push proactive alert to Android: %s", exc)
+            return False
 
     def _is_duplicate(self, key: str | None) -> bool:
         if not key:
@@ -244,7 +266,7 @@ class EventRouter:
             if is_quiet_hours(self.cfg) and ev.priority < Priority.CRITICAL:
                 self.store.add_digest_item(ev.source, ev.kind, ev.title, ev.body, urgency="normal")
                 return None
-            await self.telegram.send_message(msg, chat_id=ev.reply_chat_id)
+            await self._send_telegram_safe(msg, chat_id=ev.reply_chat_id, source=ev.source)
             await self._push_proactive_android(source=ev.source, kind=ev.kind, title=ev.title, text=msg)
             return msg
 
@@ -280,7 +302,7 @@ class EventRouter:
                 icon = "🚨" if triage_res.urgency in ("high", "critical") else "🔔"
                 warn = "\n⚠️ 의심스러운 프롬프트 인젝션 문구가 감지되었습니다." if triage_res.injection_suspected else ""
                 text = f"{icon} [{ev.source}] {triage_res.summary}{warn}"
-                await self.telegram.send_message(text, chat_id=ev.reply_chat_id)
+                await self._send_telegram_safe(text, chat_id=ev.reply_chat_id, source=ev.source)
                 await self._push_proactive_android(source=ev.source, kind=ev.kind, title=ev.title, text=text)
                 return text
 
@@ -360,7 +382,19 @@ class EventRouter:
                             is_proactive=False,
                         )
                     elif ev.source == "telegram" or ev.priority >= Priority.HIGH:
-                        await self.telegram.send_message(err_msg, chat_id=ev.reply_chat_id, reply_to_message_id=ev.reply_to_message_id)
+                        await self._send_telegram_safe(
+                            err_msg,
+                            chat_id=ev.reply_chat_id,
+                            reply_to_message_id=ev.reply_to_message_id,
+                            source=ev.source,
+                        )
+                        if ev.source != "telegram":
+                            await self._push_proactive_android(
+                                source=ev.source,
+                                kind=ev.kind,
+                                title=ev.title,
+                                text=err_msg,
+                            )
                     return err_msg
         finally:
             if is_android_chat and self.android_sensor is not None:
@@ -391,7 +425,19 @@ class EventRouter:
                     is_proactive=False,
                 )
             elif ev.source == "telegram" or ev.priority >= Priority.HIGH:
-                await self.telegram.send_message(err_msg, chat_id=ev.reply_chat_id, reply_to_message_id=ev.reply_to_message_id)
+                await self._send_telegram_safe(
+                    err_msg,
+                    chat_id=ev.reply_chat_id,
+                    reply_to_message_id=ev.reply_to_message_id,
+                    source=ev.source,
+                )
+                if ev.source != "telegram":
+                    await self._push_proactive_android(
+                        source=ev.source,
+                        kind=ev.kind,
+                        title=ev.title,
+                        text=err_msg,
+                    )
             return err_msg
 
         sent: str | None = None
@@ -412,16 +458,17 @@ class EventRouter:
                         is_proactive=False,
                     )
                 if self.cfg.android.mirror_chat_to_telegram:
-                    await self.telegram.send_message(f"📱 [Android 채팅 응답]\n{safe_resp}")
+                    await self._send_telegram_safe(f"📱 [Android 채팅 응답]\n{safe_resp}", source="android_chat")
                 sent = safe_resp
             elif ev.source != "telegram" and is_quiet_hours(self.cfg) and ev.priority < Priority.CRITICAL:
                 # Quiet hours only suppress proactive non-critical alerts, never direct replies
                 self.store.add_digest_item(ev.source, ev.kind, ev.title, safe_resp[:500], urgency="normal")
             else:
-                await self.telegram.send_message(
+                await self._send_telegram_safe(
                     safe_resp,
                     chat_id=ev.reply_chat_id,
                     reply_to_message_id=ev.reply_to_message_id,
+                    source=ev.source,
                 )
                 if ev.source != "telegram":
                     await self._push_proactive_android(
@@ -451,10 +498,11 @@ class EventRouter:
                     is_proactive=False,
                 )
             elif ev.source == "telegram":
-                await self.telegram.send_message(
+                await self._send_telegram_safe(
                     err_msg,
                     chat_id=ev.reply_chat_id,
                     reply_to_message_id=ev.reply_to_message_id,
+                    source=ev.source,
                 )
             sent = err_msg
 
@@ -496,7 +544,7 @@ class EventRouter:
                     is_proactive=False,
                 )
             else:
-                await self.telegram.send_message(safe_resp, chat_id=reply_chat_id)
+                await self._send_telegram_safe(safe_resp, chat_id=reply_chat_id, source="schedule")
                 await self._push_proactive_android(
                     source="schedule",
                     kind="schedule.digest",

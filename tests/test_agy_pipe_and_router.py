@@ -528,3 +528,135 @@ for line in sys.stdin:
             store.close()
 
     asyncio.run(_run())
+
+
+def test_router_delivers_proactive_to_android_when_telegram_fails(tmp_path: Path) -> None:
+    from agy_pulse.telegram import TelegramError
+
+    class FailingTelegram(TelegramClient):
+        @property
+        def is_configured(self) -> bool:
+            return True
+
+        async def send_message(self, text: str, *, chat_id: str | None = None, reply_to_message_id: int | None = None, reply_markup=None) -> int | None:
+            raise TelegramError('Telegram HTTP 403 on sendMessage: {"ok":false,"error_code":403,"description":"Forbidden: bot was blocked by the user"}', status_code=403)
+
+        async def send_chat_action(self, action: str = "typing", *, chat_id: str | None = None) -> None:
+            return None
+
+    class FakeAndroidSensor:
+        def __init__(self) -> None:
+            self.published: list[dict] = []
+
+        async def publish_chat_message(self, **kwargs):
+            self.published.append(kwargs)
+            return kwargs
+
+        async def send_typing(self, active: bool, label: str = "", *, device_id: str | None = None) -> None:
+            return None
+
+    async def _run() -> None:
+        fake_bin = _make_fake_agy(tmp_path)
+        cfg = PulseConfig(home_dir=tmp_path / "pulse")
+        cfg.agy.binary = str(fake_bin)
+        cfg.telegram.chat_id = "chat1"
+        cfg.android.enabled = True
+        cfg.android.push_proactive_to_android = True
+
+        main_ws, triage_ws, settings_path = ensure_workspaces(cfg)
+        store = PulseStore(cfg.db_path)
+        tg = FailingTelegram(cfg.telegram, store=store, attachments_dir=main_ws / "inbox" / "attachments")
+        android = FakeAndroidSensor()
+
+        main_pipe = AgyPipeWorker(
+            lane="main",
+            model=cfg.agy.main_model,
+            workspace_dir=main_ws,
+            settings_path=settings_path,
+            socket_path=cfg.socket_path,
+            home_dir=cfg.home_dir,
+            pipe_cfg=cfg.agy,
+        )
+        triage_pipe = AgyPipeWorker(
+            lane="triage",
+            model=cfg.agy.triage_model,
+            workspace_dir=triage_ws,
+            settings_path=settings_path,
+            socket_path=cfg.socket_path,
+            home_dir=cfg.home_dir,
+            pipe_cfg=cfg.agy,
+        )
+        router = EventRouter(
+            cfg=cfg,
+            store=store,
+            telegram=tg,
+            main_pipe=main_pipe,
+            triage_pipe=triage_pipe,
+            android_sensor=android,  # type: ignore[arg-type]
+        )
+
+        await main_pipe.start()
+        await triage_pipe.start()
+        try:
+            # 1. schedule.main
+            out_main = await router.handle_event(
+                Event(
+                    source="schedule",
+                    kind="schedule.main",
+                    title="agy-usage-watch",
+                    body="Check quota",
+                    trust=TrustLevel.TRUSTED,
+                    bypass_triage=True,
+                )
+            )
+            assert out_main and "MAIN_REPLY" in out_main
+
+            # 2. schedule.notify
+            out_notify = await router.handle_event(
+                Event(
+                    source="schedule",
+                    kind="schedule.notify",
+                    title="물 마시기",
+                    body="한 잔",
+                    trust=TrustLevel.TRUSTED,
+                    bypass_triage=True,
+                )
+            )
+            assert out_notify and "물 마시기" in out_notify
+
+            # 3. TriageAction.NOTIFY
+            out_triage = await router.handle_event(
+                Event(
+                    source="email",
+                    kind="email.received",
+                    title="결제",
+                    body="RECEIPT 15000원",
+                    trust=TrustLevel.UNTRUSTED,
+                )
+            )
+            assert out_triage and "카드 결제 15,000원" in out_triage
+
+            # 4. Digest briefing
+            store.add_digest_item("webhook", "webhook.analytics", "통계", "주간 리포트", urgency="low")
+            out_digest = await router.run_digest_briefing(reply_chat_id="chat1")
+            assert out_digest and "MAIN_REPLY" in out_digest
+
+            assert len(android.published) == 4
+            assert all(item["is_proactive"] is True for item in android.published)
+            assert [(item["source"], item["kind"]) for item in android.published] == [
+                ("schedule", "schedule.main"),
+                ("schedule", "schedule.notify"),
+                ("email", "email.received"),
+                ("schedule", "schedule.digest"),
+            ]
+
+            audits = store.recent_audits(limit=30)
+            tg_errors = [a for a in audits if a["category"] == "telegram.send_error"]
+            assert len(tg_errors) == 4
+            assert all("403" in a["summary"] for a in tg_errors)
+        finally:
+            await main_pipe.stop()
+            await triage_pipe.stop()
+            store.close()
+
+    asyncio.run(_run())

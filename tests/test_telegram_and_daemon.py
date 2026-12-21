@@ -282,3 +282,66 @@ def test_android_typing_cleared_after_non_android_approval_and_multi_device(tmp_
             daemon.store.close()
 
     asyncio.run(_run())
+
+
+def test_telegram_api_call_does_not_retry_permanent_4xx_but_retries_transient(tmp_path: Path, monkeypatch) -> None:
+    from agy_pulse.store import PulseStore
+    from agy_pulse.telegram import TelegramClient, TelegramError
+
+    async def _run() -> None:
+        cfg = PulseConfig(home_dir=tmp_path / "pulse")
+        cfg.telegram.enabled = True
+        store = PulseStore(cfg.db_path)
+        client = TelegramClient(cfg.telegram, store=store, attachments_dir=tmp_path / "att")
+
+        async def _no_sleep(_delay: float) -> None:
+            return None
+
+        monkeypatch.setattr("agy_pulse.telegram.asyncio.sleep", _no_sleep)
+
+        try:
+            # 1. Permanent 403 -> invoked once (no retry)
+            calls_403 = 0
+
+            def _sync_403(method, payload, timeout):
+                nonlocal calls_403
+                calls_403 += 1
+                raise TelegramError("Forbidden", status_code=403)
+
+            monkeypatch.setattr(client, "_call_sync", _sync_403)
+            with pytest.raises(TelegramError) as exc_info:
+                await client.api_call("sendMessage", {"chat_id": "1", "text": "hi"}, retries=3)
+            assert exc_info.value.is_permanent is True
+            assert calls_403 == 1
+
+            # 2. Retryable 429 -> retried up to `retries`
+            calls_429 = 0
+
+            def _sync_429(method, payload, timeout):
+                nonlocal calls_429
+                calls_429 += 1
+                raise TelegramError("Too Many Requests", status_code=429)
+
+            monkeypatch.setattr(client, "_call_sync", _sync_429)
+            with pytest.raises(TelegramError) as exc_info:
+                await client.api_call("sendMessage", {"chat_id": "1", "text": "hi"}, retries=3)
+            assert exc_info.value.is_permanent is False
+            assert calls_429 == 3
+
+            # 3. Network/unknown error (status_code=None) -> retried up to `retries`
+            calls_net = 0
+
+            def _sync_net(method, payload, timeout):
+                nonlocal calls_net
+                calls_net += 1
+                raise TelegramError("URLError", status_code=None)
+
+            monkeypatch.setattr(client, "_call_sync", _sync_net)
+            with pytest.raises(TelegramError) as exc_info:
+                await client.api_call("sendMessage", {"chat_id": "1", "text": "hi"}, retries=3)
+            assert exc_info.value.is_permanent is False
+            assert calls_net == 3
+        finally:
+            store.close()
+
+    asyncio.run(_run())

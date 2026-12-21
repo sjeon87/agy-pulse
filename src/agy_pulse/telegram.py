@@ -53,6 +53,18 @@ def _split_chunks(text: str, limit: int = 3900) -> list[str]:
 class TelegramError(RuntimeError):
     """Telegram API error (sanitized so bot token never leaks into logs)."""
 
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+    @property
+    def is_permanent(self) -> bool:
+        return (
+            self.status_code is not None
+            and 400 <= self.status_code < 500
+            and self.status_code not in (408, 429)
+        )
+
 
 class TelegramClient:
     """Zero-dependency async Telegram Bot API client using stdlib urllib."""
@@ -101,13 +113,18 @@ class TelegramClient:
                 err_body = exc.read().decode("utf-8", errors="replace")[:300]
             except Exception:
                 pass
-            raise TelegramError(f"Telegram HTTP {exc.code} on {method}: {err_body}") from None
+            raise TelegramError(
+                f"Telegram HTTP {exc.code} on {method}: {err_body}",
+                status_code=int(exc.code),
+            ) from None
         except Exception as exc:
             raise TelegramError(f"Telegram request failed on {method}: {type(exc).__name__}") from None
 
         if not data.get("ok"):
             desc = data.get("description", "unknown error")
-            raise TelegramError(f"Telegram API error on {method}: {desc}")
+            err_code = data.get("error_code")
+            status = int(err_code) if isinstance(err_code, int) else None
+            raise TelegramError(f"Telegram API error on {method}: {desc}", status_code=status)
         return data.get("result")
 
     async def api_call(
@@ -123,7 +140,7 @@ class TelegramClient:
             try:
                 return await asyncio.to_thread(self._call_sync, method, payload, timeout)
             except TelegramError as exc:
-                if attempt + 1 >= retries:
+                if exc.is_permanent or attempt + 1 >= retries:
                     raise
                 log.debug("Telegram %s retry %d: %s", method, attempt + 1, exc)
                 await asyncio.sleep(delay)

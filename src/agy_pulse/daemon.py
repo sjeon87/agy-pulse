@@ -492,7 +492,10 @@ class PulseDaemon:
 
     async def _bg_rotate(self, chat_id: str) -> None:
         await self.router.flush_and_rotate_main()
-        await self.telegram.send_message("✅ memory/ 정리 및 새 세션 롤오버 완료.", chat_id=chat_id)
+        try:
+            await self.telegram.send_message("✅ memory/ 정리 및 새 세션 롤오버 완료.", chat_id=chat_id)
+        except Exception as exc:
+            log.warning("Failed to send rollover completion message to Telegram: %s", exc)
 
     def _handle_allowlist_command(self, arg: str) -> str:
         parts = arg.strip().split()

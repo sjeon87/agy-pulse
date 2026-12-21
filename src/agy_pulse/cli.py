@@ -522,7 +522,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_sa.add_argument("--at", dest="at_spec", help='Wall-clock time (e.g. "15:30", "2026-12-20 09:00")')
     p_sa.add_argument("--cron", help='5-field cron (e.g. "0 8 * * mon-fri" or "@daily")')
     p_sa.add_argument("--name", help="Short human label")
-    p_sa.add_argument("--target", choices=["main", "notify", "digest"], default="main")
+    p_sa.add_argument(
+        "--target",
+        choices=["main", "notify", "digest"],
+        default="main",
+        help="Execution mode (outputs are automatically delivered to both Telegram and Android app when enabled)",
+    )
     p_sa.add_argument("--max-runs", type=int, default=None)
 
     for act in ("pause", "resume", "delete"):
