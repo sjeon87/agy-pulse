@@ -492,13 +492,15 @@ class PulseBridgeCoordinator(
             is IncomingServerFrame.HelloAck -> {
                 handshakeComplete = true
                 reconnectAttempt = 0
+                val now = System.currentTimeMillis()
                 _state.update {
                     it.copy(
                         status = ConnectionStatus.CONNECTED,
                         sessionId = frame.sessionId,
                         serverVersion = frame.serverVersion,
                         lastError = "",
-                        lastConnectedAtMs = System.currentTimeMillis(),
+                        lastConnectedAtMs = now,
+                        lastChatSyncRequestedAtMs = now,
                         reconnectAttempt = 0,
                     )
                 }

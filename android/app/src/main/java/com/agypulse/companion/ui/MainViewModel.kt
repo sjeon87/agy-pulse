@@ -16,6 +16,7 @@ import com.agypulse.companion.bridge.BridgeRuntimeState
 import com.agypulse.companion.bridge.PulseBridgeService
 import com.agypulse.companion.data.ActionPolicyMode
 import com.agypulse.companion.data.BridgeSettings
+import com.agypulse.companion.data.ChatReadPosition
 import com.agypulse.companion.data.PackageFilterMode
 import com.agypulse.companion.data.db.ActivityLogEntity
 import com.agypulse.companion.data.db.ChatMessageEntity
@@ -57,9 +58,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         .recentFlow(120)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    val chatMessages: StateFlow<List<ChatMessageEntity>> = app.database.chatMessageDao()
+    val chatMessages: StateFlow<List<ChatMessageEntity>?> = app.database.chatMessageDao()
         .allFlow()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     val pendingApprovalsCount: StateFlow<Int> = app.database.chatMessageDao()
         .pendingApprovalCountFlow()
@@ -107,7 +108,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         app.bridgeCoordinator.sendApprovalDecision(approvalId, approved, always)
     }
 
+    fun currentChatReadPosition(): ChatReadPosition = app.settingsRepository.currentChatReadPosition
+
+    fun saveChatReadPosition(position: ChatReadPosition) {
+        app.settingsRepository.saveChatReadPosition(position)
+    }
+
     fun clearChatHistory() {
+        app.settingsRepository.clearChatReadPosition()
         viewModelScope.launch(Dispatchers.IO) {
             app.database.chatMessageDao().clearAll()
             app.database.chatOutboxDao().clearAll()

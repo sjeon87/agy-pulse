@@ -237,8 +237,14 @@ class SettingsRepository(context: Context) {
     private val _settings = MutableStateFlow(load())
     val settings: StateFlow<BridgeSettings> = _settings.asStateFlow()
 
+    private val _chatReadPosition = MutableStateFlow(loadChatReadPosition())
+    val chatReadPosition: StateFlow<ChatReadPosition> = _chatReadPosition.asStateFlow()
+
     val current: BridgeSettings
         get() = _settings.value
+
+    val currentChatReadPosition: ChatReadPosition
+        get() = _chatReadPosition.value
 
     private fun load(): BridgeSettings {
         var deviceId = prefs.getString(KEY_DEVICE_ID, null)?.trim().orEmpty()
@@ -327,6 +333,41 @@ class SettingsRepository(context: Context) {
         update { cur -> if (seq > cur.lastSyncedChatSeq) cur.copy(lastSyncedChatSeq = seq) else cur }
     }
 
+    private fun loadChatReadPosition(): ChatReadPosition = ChatReadPosition(
+        anchorMessageId = prefs.getLong(KEY_CHAT_READ_ANCHOR_MSG_ID, 0L).coerceAtLeast(0L),
+        anchorScrollOffsetPx = prefs.getInt(KEY_CHAT_READ_ANCHOR_OFFSET_PX, 0).coerceAtLeast(0),
+        lastReadMessageId = prefs.getLong(KEY_CHAT_LAST_READ_MSG_ID, 0L).coerceAtLeast(0L),
+        wasAtBottom = prefs.getBoolean(KEY_CHAT_READ_WAS_AT_BOTTOM, true),
+    )
+
+    fun saveChatReadPosition(position: ChatReadPosition) {
+        val sanitized = ChatReadPosition(
+            anchorMessageId = position.anchorMessageId.coerceAtLeast(0L),
+            anchorScrollOffsetPx = position.anchorScrollOffsetPx.coerceAtLeast(0),
+            lastReadMessageId = position.lastReadMessageId.coerceAtLeast(0L),
+            wasAtBottom = position.wasAtBottom,
+        )
+        if (sanitized == _chatReadPosition.value) return
+        _chatReadPosition.value = sanitized
+        prefs.edit()
+            .putLong(KEY_CHAT_READ_ANCHOR_MSG_ID, sanitized.anchorMessageId)
+            .putInt(KEY_CHAT_READ_ANCHOR_OFFSET_PX, sanitized.anchorScrollOffsetPx)
+            .putLong(KEY_CHAT_LAST_READ_MSG_ID, sanitized.lastReadMessageId)
+            .putBoolean(KEY_CHAT_READ_WAS_AT_BOTTOM, sanitized.wasAtBottom)
+            .apply()
+    }
+
+    fun clearChatReadPosition() {
+        val reset = ChatReadPosition()
+        _chatReadPosition.value = reset
+        prefs.edit()
+            .remove(KEY_CHAT_READ_ANCHOR_MSG_ID)
+            .remove(KEY_CHAT_READ_ANCHOR_OFFSET_PX)
+            .remove(KEY_CHAT_LAST_READ_MSG_ID)
+            .remove(KEY_CHAT_READ_WAS_AT_BOTTOM)
+            .apply()
+    }
+
     fun update(transform: (BridgeSettings) -> BridgeSettings) {
         val next = transform(_settings.value)
         save(next)
@@ -387,5 +428,9 @@ class SettingsRepository(context: Context) {
         private const val KEY_START_ON_BOOT = "start_on_boot"
         private const val KEY_RECEIVE_PROACTIVE = "receive_proactive_alerts"
         private const val KEY_LAST_CHAT_SEQ = "last_synced_chat_seq"
+        private const val KEY_CHAT_READ_ANCHOR_MSG_ID = "chat_read_anchor_msg_id"
+        private const val KEY_CHAT_READ_ANCHOR_OFFSET_PX = "chat_read_anchor_offset_px"
+        private const val KEY_CHAT_LAST_READ_MSG_ID = "chat_last_read_msg_id"
+        private const val KEY_CHAT_READ_WAS_AT_BOTTOM = "chat_read_was_at_bottom"
     }
 }

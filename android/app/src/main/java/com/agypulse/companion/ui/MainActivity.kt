@@ -168,6 +168,8 @@ private fun AgyPulseCompanionRoot(
             when (selectedTab) {
                 MainTab.CHAT -> ChatScreen(
                     messages = chatMessages,
+                    getSavedReadPosition = vm::currentChatReadPosition,
+                    onSaveReadPosition = vm::saveChatReadPosition,
                     bridgeState = bridgeState,
                     pendingAttachments = pendingAttachments,
                     attachmentError = attachmentError,

@@ -7,10 +7,16 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,10 +36,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -46,6 +52,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Terminal
@@ -60,12 +67,18 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -73,6 +86,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -81,8 +95,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.agypulse.companion.bridge.BridgeRuntimeState
 import com.agypulse.companion.bridge.ConnectionStatus
+import com.agypulse.companion.data.ChatReadPosition
+import com.agypulse.companion.data.ChatReadPositionLogic
+import com.agypulse.companion.data.VisibleChatItem
 import com.agypulse.companion.data.db.ChatMessageEntity
 import com.agypulse.companion.protocol.ChatAttachmentPayload
 import com.agypulse.companion.ui.components.LiveStatusDot
@@ -114,9 +134,44 @@ private val QUICK_COMMANDS = listOf(
     QuickSlashCommand("/help", "/help"),
 )
 
+private data class PendingChatScroll(
+    val targetIndex: Int,
+    val targetOffsetPx: Int = 0,
+    val animate: Boolean = true,
+    val scrollToBottomOfTarget: Boolean = false,
+    val minExpectedItemCount: Int = 0,
+    val token: Long = System.nanoTime(),
+)
+
+private data class ScrollViewportSnapshot(
+    val firstIndex: Int,
+    val firstOffset: Int,
+    val isScrollInProgress: Boolean,
+    val canScrollForward: Boolean,
+    val viewportStart: Int,
+    val viewportEnd: Int,
+    val afterPadding: Int,
+    val visibleItems: List<VisibleChatItem>,
+)
+
+private class ChatTimelineTracker(
+    var latestSavedPos: ChatReadPosition,
+    var hadPriorSavedPositionOnOpen: Boolean,
+    var prevLastMessageId: Long,
+    var prevTypingActive: Boolean,
+    var prevSendScrollSignal: Int,
+    var activeSessionStartMs: Long,
+    var readPositionAtBackground: ChatReadPosition? = null,
+    var pendingUserScrollToBottom: Boolean = false,
+    var userInteractedInSession: Boolean = false,
+    var activeBackfillDividerId: Long? = null,
+)
+
 @Composable
 fun ChatScreen(
-    messages: List<ChatMessageEntity>,
+    messages: List<ChatMessageEntity>?,
+    getSavedReadPosition: () -> ChatReadPosition,
+    onSaveReadPosition: (ChatReadPosition) -> Unit,
     bridgeState: BridgeRuntimeState,
     pendingAttachments: List<ChatAttachmentPayload>,
     attachmentError: String?,
@@ -128,24 +183,20 @@ fun ChatScreen(
     onClearChat: () -> Unit,
 ) {
     val c = PulseThemeColors
-    val context = LocalContext.current
-    val listState = rememberLazyListState()
-    val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
     var draft by rememberSaveable { mutableStateOf("") }
     var showCommands by rememberSaveable { mutableStateOf(false) }
+    var sendScrollSignal by remember { mutableIntStateOf(0) }
+
+    val sendWithScroll: (String) -> Unit = { text ->
+        sendScrollSignal += 1
+        onSendMessage(text)
+    }
 
     val docPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris ->
         if (uris.isNotEmpty()) {
             onAttachUris(uris)
-        }
-    }
-
-    LaunchedEffect(messages.size, bridgeState.typing.active) {
-        val total = messages.size + if (bridgeState.typing.active) 1 else 0
-        if (total > 0) {
-            listState.animateScrollToItem(total - 1)
         }
     }
 
@@ -158,58 +209,30 @@ fun ChatScreen(
         // 1. Frameless Sleek Chat Header
         ChatHeader(
             bridgeState = bridgeState,
-            messageCount = messages.size,
+            messageCount = messages?.size ?: 0,
             onClearChat = onClearChat,
         )
 
-        // 2. Message Timeline
-        LazyColumn(
-            state = listState,
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            if (messages.isEmpty()) {
-                item {
-                    EmptyChatWelcome(onQuickPrompt = { onSendMessage(it) })
-                }
-            }
-
-            items(messages, key = { it.id }) { msg ->
-                when (msg.role) {
-                    "user" -> UserMessageBubble(msg, timeFmt)
-                    "approval" -> ApprovalCardItem(
-                        msg = msg,
-                        timeFmt = timeFmt,
-                        onApprove = { onDecideApproval(msg.approvalId, true, false) },
-                        onApproveAlways = { onDecideApproval(msg.approvalId, true, true) },
-                        onReject = { onDecideApproval(msg.approvalId, false, false) },
-                    )
-                    "proactive" -> ProactiveMessageCard(
-                        msg = msg,
-                        timeFmt = timeFmt,
-                        onCopy = { copyToClipboard(context, msg.text) },
-                    )
-                    "system" -> SystemMessageCard(
-                        msg = msg,
-                        timeFmt = timeFmt,
-                        onCopy = { copyToClipboard(context, msg.text) },
-                    )
-                    else -> AssistantMessageBubble(
-                        msg = msg,
-                        timeFmt = timeFmt,
-                        onCopy = { copyToClipboard(context, msg.text) },
-                    )
-                }
-            }
-
-            if (bridgeState.typing.active) {
-                item(key = "typing_indicator") {
-                    TypingBubble(label = bridgeState.typing.label.ifBlank { "생각 중…" })
-                }
-            }
+        // 2. Message Timeline (mounted only once initial DB load completes so LazyListState starts at saved position)
+        if (messages == null) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            )
+        } else {
+            ChatMessageTimeline(
+                messages = messages,
+                getSavedReadPosition = getSavedReadPosition,
+                onSaveReadPosition = onSaveReadPosition,
+                bridgeState = bridgeState,
+                sendScrollSignal = sendScrollSignal,
+                onQuickPrompt = sendWithScroll,
+                onDecideApproval = onDecideApproval,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            )
         }
 
         // 3. Collapsible Slash Command Strip
@@ -231,7 +254,7 @@ fun ChatScreen(
                             .clip(RoundedCornerShape(999.dp))
                             .clickable {
                                 if (qc.sendImmediately) {
-                                    onSendMessage(qc.command)
+                                    sendWithScroll(qc.command)
                                     showCommands = false
                                 } else {
                                     draft = qc.command
@@ -391,7 +414,7 @@ fun ChatScreen(
                                 val toSend = draft
                                 draft = ""
                                 showCommands = false
-                                onSendMessage(toSend)
+                                sendWithScroll(toSend)
                             },
                         contentAlignment = Alignment.Center,
                     ) {
@@ -403,6 +426,658 @@ fun ChatScreen(
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatMessageTimeline(
+    messages: List<ChatMessageEntity>,
+    getSavedReadPosition: () -> ChatReadPosition,
+    onSaveReadPosition: (ChatReadPosition) -> Unit,
+    bridgeState: BridgeRuntimeState,
+    sendScrollSignal: Int,
+    onQuickPrompt: (String) -> Unit,
+    onDecideApproval: (approvalId: String, approved: Boolean, always: Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val c = PulseThemeColors
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+    val bottomTolerancePx = remember(density) { with(density) { 24.dp.roundToPx() } }
+    val minReadVisiblePx = remember(density) { with(density) { 48.dp.roundToPx() } }
+
+    val initialSaved = remember { getSavedReadPosition() }
+    val initialPlan = remember {
+        ChatReadPositionLogic.resolveRestorePlan(
+            messageIds = messages.map { it.id },
+            saved = initialSaved,
+        )
+    }
+    val listState = remember {
+        LazyListState(
+            firstVisibleItemIndex = initialPlan.scrollTargetIndex,
+            firstVisibleItemScrollOffset = initialPlan.scrollTargetOffsetPx,
+        )
+    }
+
+    var unreadDividerBeforeMessageId by remember { mutableStateOf(initialPlan.unreadDividerBeforeMessageId) }
+    var pendingScroll by remember { mutableStateOf<PendingChatScroll?>(null) }
+    var wasBackgrounded by remember { mutableStateOf(false) }
+    var isLifecycleResumed by remember {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+
+    val tracker = remember {
+        ChatTimelineTracker(
+            latestSavedPos = initialSaved,
+            hadPriorSavedPositionOnOpen = initialSaved.hasSavedPosition,
+            prevLastMessageId = messages.lastOrNull()?.id ?: 0L,
+            prevTypingActive = bridgeState.typing.active,
+            prevSendScrollSignal = sendScrollSignal,
+            activeSessionStartMs = System.currentTimeMillis(),
+        )
+    }
+
+    var liveIsAtBottom by remember {
+        mutableStateOf(
+            if (messages.isEmpty()) true else initialSaved.wasAtBottom && initialPlan.unreadCount == 0,
+        )
+    }
+    var liveLastReadMessageId by remember {
+        mutableLongStateOf(
+            if (messages.isNotEmpty() && initialSaved.lastReadMessageId <= messages.last().id) {
+                initialSaved.lastReadMessageId
+            } else {
+                0L
+            },
+        )
+    }
+
+    val currentMessages by rememberUpdatedState(messages)
+    val currentDividerId by rememberUpdatedState(unreadDividerBeforeMessageId)
+    val currentOnSave by rememberUpdatedState(onSaveReadPosition)
+
+    fun captureAndPersistFromCurrentLayout() {
+        val msgs = currentMessages
+        if (msgs.isEmpty()) return
+        val layoutInfo = listState.layoutInfo
+        val visibleItems = layoutInfo.visibleItemsInfo.map { item ->
+            VisibleChatItem(
+                messageId = item.key as? Long,
+                listIndex = item.index,
+                offsetPx = item.offset,
+                sizePx = item.size,
+            )
+        }
+        val messageIds = msgs.map { it.id }
+        val lastMsgListIdx = ChatReadPositionLogic.lastMessageListIndex(
+            messageIds = messageIds,
+            unreadDividerBeforeMessageId = currentDividerId,
+        )
+        val captured = ChatReadPositionLogic.captureReadPosition(
+            visibleItems = visibleItems,
+            firstVisibleItemIndex = listState.firstVisibleItemIndex,
+            firstVisibleItemScrollOffset = listState.firstVisibleItemScrollOffset,
+            viewportStartOffset = layoutInfo.viewportStartOffset,
+            viewportEndOffset = layoutInfo.viewportEndOffset,
+            afterContentPadding = layoutInfo.afterContentPadding,
+            canScrollForward = listState.canScrollForward,
+            lastMessageListIndex = lastMsgListIdx,
+            previous = tracker.latestSavedPos,
+            maxMessageId = msgs.last().id,
+            bottomTolerancePx = bottomTolerancePx,
+            minReadVisiblePx = minReadVisiblePx,
+        )
+        if (captured != null) {
+            tracker.latestSavedPos = captured
+            currentOnSave(captured)
+        } else if (tracker.latestSavedPos.hasSavedPosition) {
+            currentOnSave(tracker.latestSavedPos)
+        }
+    }
+
+    // Lifecycle & dispose persistence (handles tab switches, backgrounding, rotation, and exit)
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    tracker.activeSessionStartMs = System.currentTimeMillis()
+                    isLifecycleResumed = true
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    if (!wasBackgrounded) {
+                        captureAndPersistFromCurrentLayout()
+                    }
+                    isLifecycleResumed = false
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    if (!wasBackgrounded) {
+                        tracker.readPositionAtBackground = tracker.latestSavedPos
+                        wasBackgrounded = true
+                    }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            if (!wasBackgrounded && currentMessages.isNotEmpty()) {
+                captureAndPersistFromCurrentLayout()
+            }
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    val messageIds = remember(messages) { messages.map { it.id } }
+    val dividerMsgIdx = remember(messageIds, unreadDividerBeforeMessageId) {
+        ChatReadPositionLogic.dividerListIndex(messageIds, unreadDividerBeforeMessageId)
+    }
+    val dividerUnreadCount = if (dividerMsgIdx >= 0) messages.size - dividerMsgIdx else 0
+    val totalListItems = messages.size +
+        (if (dividerMsgIdx >= 0) 1 else 0) +
+        (if (bridgeState.typing.active) 1 else 0)
+
+    // Execute programmatic scroll after LazyColumn composition includes any updated items/divider.
+    LaunchedEffect(pendingScroll) {
+        val req = pendingScroll ?: return@LaunchedEffect
+        try {
+            if (listState.layoutInfo.totalItemsCount < req.minExpectedItemCount) {
+                withFrameNanos { }
+            }
+            val itemCount = maxOf(listState.layoutInfo.totalItemsCount, req.minExpectedItemCount)
+            if (itemCount > 0) {
+                val safeIndex = req.targetIndex.coerceIn(0, itemCount - 1)
+                val safeOffset = req.targetOffsetPx.coerceAtLeast(0)
+                if (req.animate) {
+                    listState.animateScrollToItem(safeIndex, safeOffset)
+                } else {
+                    listState.scrollToItem(safeIndex, safeOffset)
+                }
+                if (req.scrollToBottomOfTarget) {
+                    if (listState.layoutInfo.visibleItemsInfo.none { it.index == safeIndex }) {
+                        withFrameNanos { }
+                    }
+                    val lastInfo = listState.layoutInfo.visibleItemsInfo.lastOrNull { it.index == safeIndex }
+                    if (lastInfo != null) {
+                        val contentEnd = listState.layoutInfo.viewportEndOffset - listState.layoutInfo.afterContentPadding
+                        val remaining = (lastInfo.offset + lastInfo.size) - contentEnd
+                        if (remaining > 0) {
+                            if (req.animate) {
+                                listState.animateScrollBy(remaining.toFloat())
+                            } else {
+                                listState.scrollBy(remaining.toFloat())
+                            }
+                        }
+                    }
+                }
+            }
+        } finally {
+            if (pendingScroll?.token == req.token) {
+                pendingScroll = null
+            }
+        }
+    }
+
+    // Track visible messages & persist read position whenever scrolling settles.
+    val isProgrammaticScrollPending = pendingScroll != null
+    LaunchedEffect(
+        listState,
+        messages,
+        unreadDividerBeforeMessageId,
+        isLifecycleResumed,
+        wasBackgrounded,
+        isProgrammaticScrollPending,
+    ) {
+        if (!isLifecycleResumed || wasBackgrounded || isProgrammaticScrollPending || messages.isEmpty()) {
+            return@LaunchedEffect
+        }
+        val lastMsgListIdx = ChatReadPositionLogic.lastMessageListIndex(
+            messageIds = messageIds,
+            unreadDividerBeforeMessageId = unreadDividerBeforeMessageId,
+        )
+        snapshotFlow {
+            val layoutInfo = listState.layoutInfo
+            ScrollViewportSnapshot(
+                firstIndex = listState.firstVisibleItemIndex,
+                firstOffset = listState.firstVisibleItemScrollOffset,
+                isScrollInProgress = listState.isScrollInProgress,
+                canScrollForward = listState.canScrollForward,
+                viewportStart = layoutInfo.viewportStartOffset,
+                viewportEnd = layoutInfo.viewportEndOffset,
+                afterPadding = layoutInfo.afterContentPadding,
+                visibleItems = layoutInfo.visibleItemsInfo.map { item ->
+                    VisibleChatItem(
+                        messageId = item.key as? Long,
+                        listIndex = item.index,
+                        offsetPx = item.offset,
+                        sizePx = item.size,
+                    )
+                },
+            )
+        }.collect { snap ->
+            if (snap.isScrollInProgress) {
+                tracker.userInteractedInSession = true
+                tracker.activeBackfillDividerId = null
+            }
+            val captured = ChatReadPositionLogic.captureReadPosition(
+                visibleItems = snap.visibleItems,
+                firstVisibleItemIndex = snap.firstIndex,
+                firstVisibleItemScrollOffset = snap.firstOffset,
+                viewportStartOffset = snap.viewportStart,
+                viewportEndOffset = snap.viewportEnd,
+                afterContentPadding = snap.afterPadding,
+                canScrollForward = snap.canScrollForward,
+                lastMessageListIndex = lastMsgListIdx,
+                previous = tracker.latestSavedPos,
+                maxMessageId = messages.last().id,
+                bottomTolerancePx = bottomTolerancePx,
+                minReadVisiblePx = minReadVisiblePx,
+            )
+            if (captured != null) {
+                tracker.latestSavedPos = captured
+                liveLastReadMessageId = captured.lastReadMessageId
+                liveIsAtBottom = captured.wasAtBottom
+                if (!snap.isScrollInProgress) {
+                    currentOnSave(captured)
+                }
+            }
+        }
+    }
+
+    // Reconcile returning from background, live incoming messages, user sends, and typing indicator.
+    LaunchedEffect(messages, bridgeState.typing.active, sendScrollSignal, isLifecycleResumed) {
+        if (!isLifecycleResumed) return@LaunchedEffect
+
+        if (messages.isEmpty()) {
+            tracker.prevLastMessageId = 0L
+            tracker.prevTypingActive = bridgeState.typing.active
+            tracker.prevSendScrollSignal = sendScrollSignal
+            tracker.latestSavedPos = ChatReadPosition()
+            tracker.hadPriorSavedPositionOnOpen = false
+            tracker.readPositionAtBackground = null
+            tracker.pendingUserScrollToBottom = false
+            tracker.activeBackfillDividerId = null
+            wasBackgrounded = false
+            unreadDividerBeforeMessageId = null
+            liveLastReadMessageId = 0L
+            liveIsAtBottom = true
+            return@LaunchedEffect
+        }
+
+        if (wasBackgrounded) {
+            val bgPos = tracker.readPositionAtBackground ?: tracker.latestSavedPos
+            wasBackgrounded = false
+            tracker.readPositionAtBackground = null
+            tracker.userInteractedInSession = false
+            tracker.activeBackfillDividerId = null
+            tracker.hadPriorSavedPositionOnOpen = bgPos.hasSavedPosition
+            tracker.prevLastMessageId = messages.last().id
+            tracker.prevTypingActive = bridgeState.typing.active
+
+            val firstUnreadIdx = if (bgPos.lastReadMessageId > 0L) {
+                messageIds.indexOfFirst { it > bgPos.lastReadMessageId }
+            } else {
+                -1
+            }
+            if (firstUnreadIdx >= 0) {
+                val targetDividerId = messages[firstUnreadIdx].id
+                unreadDividerBeforeMessageId = targetDividerId
+                if (bgPos.wasAtBottom) {
+                    val divIdx = ChatReadPositionLogic.dividerListIndex(messageIds, targetDividerId)
+                    if (divIdx >= 0) {
+                        val expectedItems = messages.size + 1 + if (bridgeState.typing.active) 1 else 0
+                        pendingScroll = PendingChatScroll(
+                            targetIndex = divIdx,
+                            targetOffsetPx = 0,
+                            animate = false,
+                            scrollToBottomOfTarget = false,
+                            minExpectedItemCount = expectedItems,
+                        )
+                    }
+                }
+            } else {
+                unreadDividerBeforeMessageId = null
+            }
+            return@LaunchedEffect
+        }
+
+        if (sendScrollSignal != tracker.prevSendScrollSignal) {
+            tracker.prevSendScrollSignal = sendScrollSignal
+            tracker.pendingUserScrollToBottom = true
+            tracker.userInteractedInSession = true
+            tracker.activeBackfillDividerId = null
+        }
+
+        val latestMsgId = messages.last().id
+        val prevLastId = tracker.prevLastMessageId
+        val hasNewMessages = latestMsgId > prevLastId
+        val typingJustActivated = bridgeState.typing.active && !tracker.prevTypingActive
+        tracker.prevTypingActive = bridgeState.typing.active
+
+        if (hasNewMessages) {
+            val newMessages = if (prevLastId > 0L) {
+                messages.filter { it.id > prevLastId }
+            } else {
+                messages
+            }
+            tracker.prevLastMessageId = latestMsgId
+
+            val includesLocalUserSend = tracker.pendingUserScrollToBottom ||
+                newMessages.any { it.role == "user" && it.status == "pending" }
+
+            if (includesLocalUserSend) {
+                tracker.pendingUserScrollToBottom = false
+                tracker.activeBackfillDividerId = null
+                unreadDividerBeforeMessageId = null
+                val targetTotal = messages.size + if (bridgeState.typing.active) 1 else 0
+                pendingScroll = PendingChatScroll(
+                    targetIndex = (targetTotal - 1).coerceAtLeast(0),
+                    targetOffsetPx = 0,
+                    animate = true,
+                    scrollToBottomOfTarget = true,
+                    minExpectedItemCount = targetTotal,
+                )
+                return@LaunchedEffect
+            }
+
+            val wasAtBottomBefore = tracker.latestSavedPos.wasAtBottom
+            if (!wasAtBottomBefore) {
+                if (unreadDividerBeforeMessageId == null && tracker.latestSavedPos.lastReadMessageId > 0L) {
+                    val firstUnread = messages.firstOrNull { it.id > tracker.latestSavedPos.lastReadMessageId }
+                    if (firstUnread != null) {
+                        unreadDividerBeforeMessageId = firstUnread.id
+                    }
+                }
+                return@LaunchedEffect
+            }
+
+            val isBackfill = ChatReadPositionLogic.isBackfillArrival(
+                newMessageCount = newMessages.size,
+                firstNewTimestampMs = newMessages.first().timestampMs,
+                activeSessionStartMs = tracker.activeSessionStartMs,
+                lastChatSyncRequestedAtMs = bridgeState.lastChatSyncRequestedAtMs,
+                nowMs = System.currentTimeMillis(),
+                userInteractedInSession = tracker.userInteractedInSession,
+                hadPriorSavedPosition = tracker.hadPriorSavedPositionOnOpen,
+            )
+
+            if (isBackfill) {
+                if (tracker.activeBackfillDividerId == null) {
+                    val divId = newMessages.first().id
+                    tracker.activeBackfillDividerId = divId
+                    unreadDividerBeforeMessageId = divId
+                    val divIdx = ChatReadPositionLogic.dividerListIndex(messageIds, divId)
+                    if (divIdx >= 0) {
+                        val expectedItems = messages.size + 1 + if (bridgeState.typing.active) 1 else 0
+                        pendingScroll = PendingChatScroll(
+                            targetIndex = divIdx,
+                            targetOffsetPx = 0,
+                            animate = false,
+                            scrollToBottomOfTarget = false,
+                            minExpectedItemCount = expectedItems,
+                        )
+                    }
+                }
+                return@LaunchedEffect
+            }
+
+            if (!tracker.hadPriorSavedPositionOnOpen && newMessages.size > 1) {
+                pendingScroll = PendingChatScroll(
+                    targetIndex = (totalListItems - 1).coerceAtLeast(0),
+                    targetOffsetPx = 0,
+                    animate = false,
+                    scrollToBottomOfTarget = true,
+                    minExpectedItemCount = totalListItems,
+                )
+                return@LaunchedEffect
+            }
+
+            val firstNewIdx = messages.indexOfFirst { it.id == newMessages.first().id }
+            val targetListIdx = ChatReadPositionLogic.messageListIndex(
+                messageIds = messageIds,
+                messageIndex = firstNewIdx,
+                unreadDividerBeforeMessageId = unreadDividerBeforeMessageId,
+            )
+            if (targetListIdx >= 0) {
+                pendingScroll = PendingChatScroll(
+                    targetIndex = targetListIdx,
+                    targetOffsetPx = 0,
+                    animate = true,
+                    scrollToBottomOfTarget = false,
+                    minExpectedItemCount = totalListItems,
+                )
+            }
+            return@LaunchedEffect
+        }
+
+        val unreadRemaining = ChatReadPositionLogic.countUnreadAfter(
+            messageIds = messageIds,
+            lastReadMessageId = tracker.latestSavedPos.lastReadMessageId,
+        )
+        if (typingJustActivated && tracker.latestSavedPos.wasAtBottom && unreadRemaining == 0) {
+            pendingScroll = PendingChatScroll(
+                targetIndex = (totalListItems - 1).coerceAtLeast(0),
+                targetOffsetPx = 0,
+                animate = true,
+                scrollToBottomOfTarget = true,
+                minExpectedItemCount = totalListItems,
+            )
+        }
+    }
+
+    val unreadBelowCount = remember(messageIds, liveLastReadMessageId) {
+        ChatReadPositionLogic.countUnreadAfter(messageIds, liveLastReadMessageId)
+    }
+
+    Box(modifier = modifier) {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (messages.isEmpty()) {
+                item(key = "empty_welcome") {
+                    EmptyChatWelcome(onQuickPrompt = onQuickPrompt)
+                }
+            } else if (dividerMsgIdx >= 0) {
+                items(
+                    items = messages.subList(0, dividerMsgIdx),
+                    key = { it.id },
+                ) { msg ->
+                    ChatMessageItem(
+                        msg = msg,
+                        timeFmt = timeFmt,
+                        context = context,
+                        onDecideApproval = onDecideApproval,
+                    )
+                }
+                item(key = "unread_divider") {
+                    UnreadMessagesDivider(unreadCount = dividerUnreadCount)
+                }
+                items(
+                    items = messages.subList(dividerMsgIdx, messages.size),
+                    key = { it.id },
+                ) { msg ->
+                    ChatMessageItem(
+                        msg = msg,
+                        timeFmt = timeFmt,
+                        context = context,
+                        onDecideApproval = onDecideApproval,
+                    )
+                }
+            } else {
+                items(messages, key = { it.id }) { msg ->
+                    ChatMessageItem(
+                        msg = msg,
+                        timeFmt = timeFmt,
+                        context = context,
+                        onDecideApproval = onDecideApproval,
+                    )
+                }
+            }
+
+            if (bridgeState.typing.active) {
+                item(key = "typing_indicator") {
+                    TypingBubble(label = bridgeState.typing.label.ifBlank { "생각 중…" })
+                }
+            }
+        }
+
+        // Floating scroll-to-bottom / unread pill when user is not at the latest message
+        AnimatedVisibility(
+            visible = messages.isNotEmpty() && !liveIsAtBottom,
+            enter = fadeIn() + scaleIn(initialScale = 0.85f),
+            exit = fadeOut() + scaleOut(targetScale = 0.85f),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = 14.dp, bottom = 12.dp),
+        ) {
+            JumpToBottomButton(
+                unreadCount = unreadBelowCount,
+                onClick = {
+                    tracker.userInteractedInSession = true
+                    tracker.activeBackfillDividerId = null
+                    pendingScroll = PendingChatScroll(
+                        targetIndex = (totalListItems - 1).coerceAtLeast(0),
+                        targetOffsetPx = 0,
+                        animate = true,
+                        scrollToBottomOfTarget = true,
+                        minExpectedItemCount = totalListItems,
+                    )
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun ChatMessageItem(
+    msg: ChatMessageEntity,
+    timeFmt: SimpleDateFormat,
+    context: Context,
+    onDecideApproval: (approvalId: String, approved: Boolean, always: Boolean) -> Unit,
+) {
+    when (msg.role) {
+        "user" -> UserMessageBubble(msg, timeFmt)
+        "approval" -> ApprovalCardItem(
+            msg = msg,
+            timeFmt = timeFmt,
+            onApprove = { onDecideApproval(msg.approvalId, true, false) },
+            onApproveAlways = { onDecideApproval(msg.approvalId, true, true) },
+            onReject = { onDecideApproval(msg.approvalId, false, false) },
+        )
+        "proactive" -> ProactiveMessageCard(
+            msg = msg,
+            timeFmt = timeFmt,
+            onCopy = { copyToClipboard(context, msg.text) },
+        )
+        "system" -> SystemMessageCard(
+            msg = msg,
+            timeFmt = timeFmt,
+            onCopy = { copyToClipboard(context, msg.text) },
+        )
+        else -> AssistantMessageBubble(
+            msg = msg,
+            timeFmt = timeFmt,
+            onCopy = { copyToClipboard(context, msg.text) },
+        )
+    }
+}
+
+@Composable
+private fun UnreadMessagesDivider(unreadCount: Int) {
+    val c = PulseThemeColors
+    val label = if (unreadCount > 0) {
+        "여기까지 읽었습니다 · 새 메시지 ${unreadCount}개"
+    } else {
+        "여기까지 읽었습니다"
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        HorizontalDivider(
+            modifier = Modifier.weight(1f),
+            color = c.accentBorder,
+            thickness = 1.dp,
+        )
+        Surface(
+            color = c.accentSoft,
+            shape = RoundedCornerShape(999.dp),
+            border = BorderStroke(1.dp, c.accentBorder),
+        ) {
+            Text(
+                text = label,
+                modifier = Modifier.padding(horizontal = 11.dp, vertical = 4.dp),
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = c.accent,
+            )
+        }
+        HorizontalDivider(
+            modifier = Modifier.weight(1f),
+            color = c.accentBorder,
+            thickness = 1.dp,
+        )
+    }
+}
+
+@Composable
+private fun JumpToBottomButton(
+    unreadCount: Int,
+    onClick: () -> Unit,
+) {
+    val c = PulseThemeColors
+    if (unreadCount > 0) {
+        Surface(
+            onClick = onClick,
+            color = c.accent,
+            shape = RoundedCornerShape(999.dp),
+            shadowElevation = 4.dp,
+        ) {
+            Row(
+                modifier = Modifier.padding(start = 12.dp, end = 8.dp, top = 7.dp, bottom = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = "새 메시지 $unreadCount",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White,
+                )
+                Icon(
+                    Icons.Default.KeyboardArrowDown,
+                    contentDescription = "맨 아래로 이동",
+                    tint = Color.White,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+    } else {
+        Surface(
+            onClick = onClick,
+            color = c.surfaceElevated,
+            shape = CircleShape,
+            border = BorderStroke(1.dp, c.borderStrong),
+            shadowElevation = 4.dp,
+            modifier = Modifier.size(40.dp),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    Icons.Default.KeyboardArrowDown,
+                    contentDescription = "맨 아래로 이동",
+                    tint = c.textPrimary,
+                    modifier = Modifier.size(22.dp),
+                )
             }
         }
     }

@@ -19,6 +19,7 @@ data class BridgeRuntimeState(
     val serverVersion: String = "",
     val lastError: String = "",
     val lastConnectedAtMs: Long = 0L,
+    val lastChatSyncRequestedAtMs: Long = 0L,
     val reconnectAttempt: Int = 0,
     val listenerConnected: Boolean = false,
     val accessibilityConnected: Boolean = false,
