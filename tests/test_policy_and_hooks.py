@@ -511,3 +511,165 @@ def test_hook_server_cancellation_notifies_approval_resolved(tmp_path: Path) -> 
             store.close()
 
     asyncio.run(_run())
+
+
+def test_policy_allow_write_dirs_and_hook_protection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agy_pulse.config import load_config
+
+    fake_home = (tmp_path / "user_home").resolve()
+    pulse_home = fake_home / ".agy-pulse"
+    ws = pulse_home / "workspace"
+    (ws / "memory").mkdir(parents=True)
+    (fake_home / "vault").mkdir(parents=True)
+    (fake_home / ".ssh").mkdir(parents=True)
+    outside = (tmp_path / "outside").resolve()
+    outside.mkdir(parents=True)
+
+    monkeypatch.setenv("HOME", str(fake_home))
+
+    cfg_path = pulse_home / "config.toml"
+    cfg_path.write_text(
+        '[policy]\nmode = "hybrid"\nallow_write_dirs = ["~", "/"]\ndeny_path_patterns = ["secret-file\\\\.txt$"]\n',
+        encoding="utf-8",
+    )
+    loaded = load_config(config_path=cfg_path, home_dir=pulse_home)
+    assert loaded.policy.allow_write_dirs == ["~", "/"]
+
+    engine = PolicyEngine(loaded.policy, home_dir=pulse_home, workspace_dir=ws)
+
+    # Trusted write inside home (~) -> auto_approve
+    d = engine.evaluate(
+        lane="main",
+        tool_name="write_file",
+        tool_args={"Path": str(fake_home / "vault" / "note.md")},
+        turn=_turn(TrustLevel.TRUSTED),
+        kill_switch=False,
+    )
+    assert d.action == "auto_approve"
+    assert "allow_write_dirs" in d.reason
+
+    # Untrusted write inside home -> still asks
+    assert (
+        engine.evaluate(
+            lane="main",
+            tool_name="write_file",
+            tool_args={"Path": str(fake_home / "vault" / "note.md")},
+            turn=_turn(TrustLevel.UNTRUSTED, "email"),
+            kill_switch=False,
+        ).action
+        == "ask"
+    )
+
+    # Strict mode -> still asks
+    strict_engine = PolicyEngine(
+        PolicyConfig(mode="strict", allow_write_dirs=["~"]),
+        home_dir=pulse_home,
+        workspace_dir=ws,
+    )
+    assert (
+        strict_engine.evaluate(
+            lane="main",
+            tool_name="write_file",
+            tool_args={"Path": str(fake_home / "vault" / "note.md")},
+            turn=_turn(TrustLevel.TRUSTED),
+            kill_switch=False,
+        ).action
+        == "ask"
+    )
+
+    # Kill switch blocks writes inside allow_write_dirs
+    assert (
+        engine.evaluate(
+            lane="main",
+            tool_name="write_file",
+            tool_args={"Path": str(fake_home / "vault" / "note.md")},
+            turn=_turn(TrustLevel.TRUSTED),
+            kill_switch=True,
+        ).action
+        == "deny"
+    )
+
+    # Sensitive paths & deny_path_patterns inside home remain strictly denied
+    for blocked in (
+        fake_home / ".ssh" / "authorized_keys",
+        fake_home / "vault" / ".env",
+        pulse_home / "config.toml",
+        fake_home / "vault" / "secret-file.txt",
+    ):
+        assert (
+            engine.evaluate(
+                lane="main",
+                tool_name="write_file",
+                tool_args={"Path": str(blocked)},
+                turn=_turn(TrustLevel.TRUSTED),
+                kill_switch=False,
+            ).action
+            == "deny"
+        ), f"Expected deny for sensitive path: {blocked}"
+
+    # Workspace hook scripts/configs are write-protected even when ~ is allowed, but still readable
+    for hook_path in (
+        ws / ".agents" / "hooks" / "pre_tool.py",
+        ws / ".agents" / "hooks.json",
+        ws / ".claude" / "hooks" / "pre_tool.py",
+        ws / ".codex" / "hooks" / "pre_tool.py",
+        ws / ".codex" / "hooks.json",
+    ):
+        assert (
+            engine.evaluate(
+                lane="main",
+                tool_name="write_file",
+                tool_args={"Path": str(hook_path)},
+                turn=_turn(TrustLevel.TRUSTED),
+                kill_switch=False,
+            ).action
+            == "deny"
+        ), f"Expected deny for hook write: {hook_path}"
+        assert (
+            engine.evaluate(
+                lane="main",
+                tool_name="read_file",
+                tool_args={"Path": str(hook_path)},
+                turn=_turn(TrustLevel.TRUSTED),
+                kill_switch=False,
+            ).action
+            == "auto_approve"
+        )
+
+    # Root "/" entry is ignored -> path outside home still asks
+    assert (
+        engine.evaluate(
+            lane="main",
+            tool_name="write_file",
+            tool_args={"Path": str(outside / "file.txt")},
+            turn=_turn(TrustLevel.TRUSTED),
+            kill_switch=False,
+        ).action
+        == "ask"
+    )
+
+    # Multi-path write must have ALL paths inside allow_write_dirs
+    assert (
+        engine.evaluate(
+            lane="main",
+            tool_name="write_file",
+            tool_args={"paths": [str(fake_home / "vault" / "a.md"), str(outside / "b.md")]},
+            turn=_turn(TrustLevel.TRUSTED),
+            kill_switch=False,
+        ).action
+        == "ask"
+    )
+
+    # Symlink escaping home directory is not auto-approved
+    escape_link = fake_home / "vault" / "escape.txt"
+    escape_link.symlink_to(outside / "target.txt")
+    assert (
+        engine.evaluate(
+            lane="main",
+            tool_name="write_file",
+            tool_args={"Path": str(escape_link)},
+            turn=_turn(TrustLevel.TRUSTED),
+            kill_switch=False,
+        ).action
+        == "ask"
+    )

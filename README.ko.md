@@ -59,7 +59,7 @@
 | 읽기 전용 내장 도구 (`read_file`, `grep_search`, `search_web` 등) | **자동 허용** |
 | 허용된 읽기 전용 셸 명령 (`himalaya envelope list`, `agy-pulse android status/notifications`, `git status` 등, 메타문자 없음) | **자동 허용** |
 | 킬 스위치(`/stop`) 활성 중 모든 쓰기/외부 도구 | **차단 (`deny`)** |
-| 신뢰 턴(텔레그램/예약/캘린더)의 `workspace/memory/` 편집 및 `agy-pulse schedule` | **자동 허용** |
+| 신뢰 턴(텔레그램/예약/캘린더)의 `workspace/memory/` 및 `allow_write_dirs` 편집, `agy-pulse schedule` | **자동 허용** |
 | 비신뢰 턴(이메일/웹훅)의 모든 쓰기·셸·MCP·예약, 또는 일반 셸·외부 전송 | **텔레그램 인라인 버튼 승인** (타임아웃 시 자동 거절) |
 
 ## 빠른 시작

@@ -440,6 +440,19 @@ class PolicyEngine:
         }
         if cfg.allow_trusted_android_reads:
             self._allow_android_trusted |= _TRUSTED_READ_ANDROID_ACTIONS
+        root_dir = Path("/").resolve(strict=False)
+        self._allow_write_dirs: list[Path] = []
+        for raw_dir in cfg.allow_write_dirs:
+            resolved_dir = _resolve_file_path(str(raw_dir), self.workspace_dir)
+            if resolved_dir is not None and resolved_dir != root_dir and resolved_dir not in self._allow_write_dirs:
+                self._allow_write_dirs.append(resolved_dir)
+        self._protected_hook_paths: tuple[Path, ...] = (
+            (self.workspace_dir / ".agents" / "hooks").resolve(strict=False),
+            (self.workspace_dir / ".agents" / "hooks.json").resolve(strict=False),
+            (self.workspace_dir / ".claude" / "hooks").resolve(strict=False),
+            (self.workspace_dir / ".codex" / "hooks").resolve(strict=False),
+            (self.workspace_dir / ".codex" / "hooks.json").resolve(strict=False),
+        )
 
     def _dynamic_rules(self) -> list[AllowlistRule]:
         if self.store is None:
@@ -649,6 +662,15 @@ class PolicyEngine:
         # 5. File write/edit tools.
         if tool_name in FILE_WRITE_TOOLS:
             paths = extract_paths(tool_args)
+            for raw_path in paths:
+                for protected in self._protected_hook_paths:
+                    if is_within_dir(raw_path, protected, cwd=effective_cwd):
+                        return PolicyDecision(
+                            "deny",
+                            f"Protected agy-pulse hook path blocked: {protected}",
+                            summary,
+                        )
+
             in_memory = bool(paths) and all(is_within_dir(p, self.memory_dir, cwd=effective_cwd) for p in paths)
             in_workspace = bool(paths) and all(is_within_dir(p, self.workspace_dir, cwd=effective_cwd) for p in paths)
 
@@ -656,6 +678,30 @@ class PolicyEngine:
                 return PolicyDecision("auto_approve", "Trusted turn writing to workspace memory/", summary)
             if in_workspace and trust == TrustLevel.TRUSTED and mode == "autonomous":
                 return PolicyDecision("auto_approve", "Autonomous trusted write inside workspace", summary)
+            if (
+                paths
+                and trust == TrustLevel.TRUSTED
+                and mode in ("hybrid", "autonomous")
+                and self._allow_write_dirs
+            ):
+                matched_dirs: list[Path] = []
+                for p in paths:
+                    hit = next(
+                        (d for d in self._allow_write_dirs if is_within_dir(p, d, cwd=effective_cwd)),
+                        None,
+                    )
+                    if hit is None:
+                        matched_dirs = []
+                        break
+                    if hit not in matched_dirs:
+                        matched_dirs.append(hit)
+                if matched_dirs:
+                    labels = ", ".join(_short_dir_label(d, self.workspace_dir) for d in matched_dirs)
+                    return PolicyDecision(
+                        "auto_approve",
+                        f"Trusted turn writing inside allow_write_dirs ({labels})",
+                        summary,
+                    )
 
             matched_dir_rule = self._match_dynamic_file_dir(paths, trust=trust, cwd=effective_cwd)
             if matched_dir_rule is not None:

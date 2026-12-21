@@ -59,7 +59,7 @@ Your signed-in **Google Antigravity CLI (`agy`)** directly owns all tools, skill
 | Read-only built-in tools (`read_file`, `grep_search`, `search_web`, etc.) | **Auto-approved** |
 | Allowlisted read-only shell commands (e.g. `himalaya envelope list`, `agy-pulse android status/notifications`, `git status`, no shell metacharacters) | **Auto-approved** |
 | Any write/external tool while kill switch (`/stop`) is active | **Denied** |
-| Trusted turns (Telegram / schedule / calendar) writing `workspace/memory/` or running `agy-pulse schedule` | **Auto-approved** |
+| Trusted turns (Telegram / schedule / calendar) writing `workspace/memory/` or configured `allow_write_dirs`, or running `agy-pulse schedule` | **Auto-approved** |
 | Untrusted turns (email / webhook) invoking any write/shell/MCP/schedule tool, or general shell/external mutations | **Telegram inline button approval** (auto-denied on timeout) |
 
 ## Quick Start

@@ -107,6 +107,7 @@ class PolicyConfig:
     allow_untrusted_android_actions: list[str] = field(default_factory=list)
     allow_trusted_android_reads: bool = True
     allow_read_mcp_tools: list[str] = field(default_factory=list)
+    allow_write_dirs: list[str] = field(default_factory=list)
     deny_path_patterns: list[str] = field(default_factory=list)
 
 
@@ -404,6 +405,7 @@ mode = "hybrid"                 # hybrid | strict | autonomous
 approval_timeout_seconds = 240.0
 hook_timeout_seconds = 300
 allow_read_mcp_tools = []       # 예: ["paseo/list_agents", "paseo/get_agent_status"]
+allow_write_dirs = []           # 신뢰 턴에서 승인 없이 파일 쓰기를 허용할 디렉토리 (예: ["~", "~/vault"]; 민감 경로·훅 파일은 항상 차단)
 allow_android_actions = []      # 신뢰 턴에서 승인 없이 실행할 안드로이드 행동 (예: ["dismiss", "ui.tap"])
 allow_untrusted_android_actions = []  # 비신뢰 알림 턴에서도 승인 없이 실행할 행동 (예: ["dismiss"])
 allow_trusted_android_reads = true    # 신뢰 턴에서 screen.capture / ui.tree 자동 허용 (폰 측 스위치로 2차 제어)
