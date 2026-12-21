@@ -5,6 +5,8 @@ import com.agypulse.companion.BuildConfig
 import com.agypulse.companion.data.ActionPermissionKeys
 import com.agypulse.companion.protocol.CapabilitySpec
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
@@ -51,6 +53,21 @@ class DeviceStatusAction : ActionHandler {
                     put("screen_read", s.isGlobalActionAllowed(ActionPermissionKeys.SCREEN_READ))
                     put("ui_control", s.isGlobalActionAllowed(ActionPermissionKeys.UI_CONTROL))
                     put("per_app_overrides", s.customOverrideAppCount())
+                },
+            )
+            put(
+                "notification_filter",
+                buildJsonObject {
+                    put("mode", s.filterMode.name.lowercase())
+                    put("package_count", s.filteredPackages.size)
+                    put("ignore_ongoing", s.ignoreOngoing)
+                    put("ignore_group_summary", s.ignoreGroupSummary)
+                    put(
+                        "packages",
+                        buildJsonArray {
+                            s.filteredPackages.sorted().take(100).forEach { add(JsonPrimitive(it)) }
+                        },
+                    )
                 },
             )
             put("active_notification_count", snap.activeNotificationCount)

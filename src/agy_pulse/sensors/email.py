@@ -179,7 +179,7 @@ class EmailSensor(Sensor):
                     source="email",
                     kind="email.received",
                     title=f"새 이메일: {subject}",
-                    body=f"발신자: {sender_display} <{sender_addr}>\n제목: {subject}\n\n{preview}",
+                    body=f"발신자: {sender_display} <{sender_addr}>\n제목: {subject}\nIMAP UID: {uid} (폴더: {self.cfg.folder})\n\n{preview}",
                     trust=TrustLevel.UNTRUSTED,
                     priority=Priority.HIGH if is_vip else Priority.NORMAL,
                     payload={

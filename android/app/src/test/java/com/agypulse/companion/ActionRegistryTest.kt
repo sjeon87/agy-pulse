@@ -12,6 +12,7 @@ import com.agypulse.companion.action.TouchPoint
 import com.agypulse.companion.data.ActionPermissionKeys
 import com.agypulse.companion.data.ActionPolicyMode
 import com.agypulse.companion.data.BridgeSettings
+import com.agypulse.companion.data.PackageFilterMode
 import com.agypulse.companion.protocol.DeviceContextSnapshot
 import com.agypulse.companion.protocol.IncomingCommand
 import com.agypulse.companion.protocol.NotificationPayload
@@ -20,6 +21,7 @@ import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -289,6 +291,29 @@ class ActionRegistryTest {
         assertFalse(ap["reply"]!!.jsonPrimitive.boolean)
         assertFalse(ap["dismiss"]!!.jsonPrimitive.boolean)
         assertFalse(ap["open"]!!.jsonPrimitive.boolean)
+        val nf = obj["notification_filter"]!!.jsonObject
+        assertEquals("blocklist", nf["mode"]!!.jsonPrimitive.content)
+        assertEquals(BridgeSettings.DEFAULT_BLOCKED_PACKAGES.size, nf["package_count"]!!.jsonPrimitive.int)
+        assertTrue(nf["ignore_ongoing"]!!.jsonPrimitive.boolean)
+        assertTrue(nf["ignore_group_summary"]!!.jsonPrimitive.boolean)
+
+        val allowSettings = settings.copy(
+            filterMode = PackageFilterMode.ALLOWLIST,
+            filteredPackages = setOf("viva.republica.toss", "com.kakao.talk"),
+        )
+        val (allowCtx, _) = makeContext(allowSettings)
+        val allowStatus = registry.dispatch(
+            IncomingCommand("c1b", "device.status", buildJsonObject {}, 5000),
+            allowCtx,
+        )
+        assertTrue(allowStatus is ActionResult.Success)
+        val allowNf = (allowStatus as ActionResult.Success).data.jsonObject["notification_filter"]!!.jsonObject
+        assertEquals("allowlist", allowNf["mode"]!!.jsonPrimitive.content)
+        assertEquals(2, allowNf["package_count"]!!.jsonPrimitive.int)
+        assertEquals(
+            listOf("com.kakao.talk", "viva.republica.toss"),
+            allowNf["packages"]!!.jsonArray.map { it.jsonPrimitive.content },
+        )
 
         val listRes = registry.dispatch(
             IncomingCommand("c2", "notifications.list", buildJsonObject {}, 5000),

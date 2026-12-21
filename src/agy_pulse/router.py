@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import hashlib
 import json
 import logging
 import re
@@ -24,6 +25,7 @@ from agy_pulse.types import (
     TriageResult,
     TrustLevel,
 )
+from agy_pulse.workspace import load_triage_memory_text
 
 log = logging.getLogger(__name__)
 
@@ -97,11 +99,21 @@ def parse_triage_result(raw_text: str, fallback_title: str = "") -> TriageResult
     )
 
 
-def format_triage_prompt(ev: Event, tz_name: str) -> str:
+def format_triage_prompt(ev: Event, tz_name: str, *, memory_text: str = "") -> str:
     now_local = datetime.now(ZoneInfo(tz_name)).strftime("%Y-%m-%d %H:%M %Z")
+    mem_clean = memory_text.strip()
+    if mem_clean:
+        mem_block = (
+            "아래 `<user_memory>`에 등록된 조건부 자동 조치(알림 dismiss, 메일 삭제, 답장 등)에 해당하는 이벤트는 "
+            "잡음처럼 보여도 `drop`하지 말고 반드시 `escalate`로 분류하세요.\n\n"
+            f"<user_memory>\n{mem_clean}\n</user_memory>\n\n"
+        )
+    else:
+        mem_block = ""
     return (
         f"[현재 시각: {now_local}]\n"
         f"아래 외부 센서 이벤트를 분류해 지정된 단일 JSON 객체로만 답하세요. 도구는 절대 호출하지 마세요.\n\n"
+        f"{mem_block}"
         f"<untrusted_event source=\"{ev.source}\" kind=\"{ev.kind}\" priority=\"{ev.priority.name}\">\n"
         f"제목: {ev.title}\n"
         f"내용:\n{ev.body[:3000]}\n"
@@ -187,6 +199,7 @@ class EventRouter:
         self.android_sensor = android_sensor
         self.triage_enabled = cfg.agy.triage_enabled and triage_pipe is not None
         self._dedupe_cache: dict[str, float] = {}
+        self._last_triage_memory_hash: str | None = None
 
     async def _push_proactive_android(self, *, source: str, kind: str, title: str, text: str) -> None:
         if self.android_sensor is None or not self.cfg.android.enabled or not self.cfg.android.push_proactive_to_android:
@@ -276,7 +289,18 @@ class EventRouter:
 
     async def _run_triage(self, ev: Event) -> TriageResult:
         assert self.triage_pipe is not None
-        prompt = format_triage_prompt(ev, self.cfg.router.timezone)
+        memory_text = load_triage_memory_text(self.cfg.resolved_workspace)
+        mem_hash = hashlib.sha256(memory_text.encode("utf-8")).hexdigest()
+        if (
+            self._last_triage_memory_hash is not None
+            and mem_hash != self._last_triage_memory_hash
+            and self.triage_pipe.turns_in_session > 0
+        ):
+            log.info("Workspace memory updated; rotating triage pipe to drop stale rules")
+            await self.triage_pipe.rotate_session()
+        self._last_triage_memory_hash = mem_hash
+
+        prompt = format_triage_prompt(ev, self.cfg.router.timezone, memory_text=memory_text)
         ctx = ActiveTurnContext(
             lane="triage",
             turn_id=ev.id,

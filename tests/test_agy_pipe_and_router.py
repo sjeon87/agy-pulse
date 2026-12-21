@@ -11,11 +11,11 @@ import sys
 
 from agy_pulse.agy_pipe import AgyPipeWorker
 from agy_pulse.config import PulseConfig
-from agy_pulse.router import EventRouter, is_quiet_hours, parse_triage_result
+from agy_pulse.router import EventRouter, format_triage_prompt, is_quiet_hours, parse_triage_result
 from agy_pulse.store import PulseStore
 from agy_pulse.telegram import TelegramClient
 from agy_pulse.types import ActiveTurnContext, Event, Priority, TriageAction, TrustLevel
-from agy_pulse.workspace import ensure_workspaces
+from agy_pulse.workspace import ensure_workspaces, load_triage_memory_text
 
 FAKE_AGY_SCRIPT = f"""#!{sys.executable}
 import json, os, sys
@@ -372,6 +372,159 @@ for line in sys.stdin:
             assert len(tg.sent) == 1
         finally:
             await main_pipe.stop()
+            store.close()
+
+    asyncio.run(_run())
+
+
+def test_triage_loads_workspace_memory_and_rotates_on_rule_change(tmp_path: Path) -> None:
+    rule_aware_script = f"""#!{sys.executable}
+import json, os, sys
+
+conv_id = "conv-mem-triage"
+lane = os.environ.get("AGY_PULSE_LANE", "main")
+print(json.dumps({{"event": "init", "conversation_id": conv_id}}), flush=True)
+
+turns = 0
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    prompt = msg["message"]["content"]
+    turns += 1
+
+    if lane == "triage":
+        mem_part = prompt.split("<user_memory>", 1)[1].split("</user_memory>", 1)[0] if "<user_memory>" in prompt else ""
+        has_rule = "쉐어링크 출석" in mem_part
+        if "쉐어링크 출석" in prompt.split("<untrusted_event", 1)[-1] and has_rule:
+            resp = json.dumps({{
+                "action": "escalate",
+                "urgency": "low",
+                "summary": "토스 쉐어링크 출석 알림",
+                "brief": f"MEMORY.md 규칙 일치 -> dismiss 필요 (triage_pid={{os.getpid()}}, triage_turn={{turns}})",
+            }}, ensure_ascii=False)
+        else:
+            resp = json.dumps({{
+                "action": "drop",
+                "urgency": "low",
+                "summary": "일반 마케팅 알림",
+                "reason": f"no rule (triage_pid={{os.getpid()}}, triage_turn={{turns}})",
+            }}, ensure_ascii=False)
+    else:
+        resp = f"MAIN_HANDLED(turn={{turns}}): {{prompt}}"
+
+    print(json.dumps({{
+        "event": "result",
+        "result": {{
+            "conversation_id": conv_id,
+            "status": "SUCCESS",
+            "response": resp,
+            "duration_seconds": 0.02,
+            "num_turns": turns,
+            "usage": {{"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}},
+        }},
+    }}), flush=True)
+"""
+
+    async def _run() -> None:
+        fake_bin = tmp_path / "fake_agy_rules"
+        fake_bin.write_text(rule_aware_script, encoding="utf-8")
+        os.chmod(fake_bin, stat.S_IRWXU)
+
+        cfg = PulseConfig(home_dir=tmp_path / "pulse")
+        cfg.agy.binary = str(fake_bin)
+        cfg.telegram.chat_id = "chat1"
+
+        main_ws, triage_ws, settings_path = ensure_workspaces(cfg)
+        # Untouched initial templates are omitted from triage prompt
+        assert load_triage_memory_text(main_ws) == ""
+        ev_sample = Event(
+            source="android",
+            kind="android.notification.posted",
+            title="📱 [토스] 출석하고 1원",
+            body="지금 쉐어링크 출석하면 1원 받을 수 있어요.",
+            trust=TrustLevel.UNTRUSTED,
+        )
+        assert "<user_memory>" not in format_triage_prompt(ev_sample, "Asia/Seoul", memory_text="")
+
+        store = PulseStore(cfg.db_path)
+        tg = FakeTelegram(cfg.telegram, store=store, attachments_dir=main_ws / "inbox" / "attachments")
+        main_pipe = AgyPipeWorker(
+            lane="main",
+            model=cfg.agy.main_model,
+            workspace_dir=main_ws,
+            settings_path=settings_path,
+            socket_path=cfg.socket_path,
+            home_dir=cfg.home_dir,
+            pipe_cfg=cfg.agy,
+        )
+        triage_pipe = AgyPipeWorker(
+            lane="triage",
+            model=cfg.agy.triage_model,
+            workspace_dir=triage_ws,
+            settings_path=settings_path,
+            socket_path=cfg.socket_path,
+            home_dir=cfg.home_dir,
+            pipe_cfg=cfg.agy,
+        )
+        router = EventRouter(cfg=cfg, store=store, telegram=tg, main_pipe=main_pipe, triage_pipe=triage_pipe)
+        await main_pipe.start()
+        await triage_pipe.start()
+        try:
+            # 1. Without any user rule in MEMORY.md -> triage drops promotional notification
+            out1 = await router.handle_event(ev_sample)
+            assert out1 is None
+            assert main_pipe.turns_in_session == 0
+            assert triage_pipe.turns_in_session == 1
+            triage_pid_before = triage_pipe.pid
+
+            # 2. User adds auto-dismiss rule to MEMORY.md -> next event rotates triage pipe and escalates!
+            (main_ws / "memory" / "MEMORY.md").write_text(
+                "# Durable Memory\n\n- 토스(Toss)의 '쉐어링크 출석' 관련 알림은 자동 dismiss 처리한다.\n",
+                encoding="utf-8",
+            )
+            mem_loaded = load_triage_memory_text(main_ws)
+            assert "쉐어링크 출석" in mem_loaded
+            assert "Active Threads" not in mem_loaded  # untouched ACTIVE.md template still omitted
+
+            prompt_with_mem = format_triage_prompt(ev_sample, "Asia/Seoul", memory_text=mem_loaded)
+            assert "<user_memory>" in prompt_with_mem
+            assert prompt_with_mem.index("<user_memory>") < prompt_with_mem.index("<untrusted_event")
+
+            out2 = await router.handle_event(
+                Event(
+                    source="android",
+                    kind="android.notification.posted",
+                    title="📱 [토스] 출석하고 1원",
+                    body="지금 쉐어링크 출석하면 1원 받을 수 있어요.\nnotification_key: 0|viva.republica.toss|1|null|100",
+                    trust=TrustLevel.UNTRUSTED,
+                )
+            )
+            assert out2 is not None and "MAIN_HANDLED(turn=1)" in out2
+            assert main_pipe.turns_in_session == 1
+            # Triage rotated so turns_in_session reset and started a fresh process
+            assert triage_pipe.turns_in_session == 1
+            assert triage_pipe.pid != triage_pid_before
+            triage_pid_after_add = triage_pipe.pid
+
+            # 3. Rule removed -> triage rotates again and drops instead of keeping stale rule in history
+            (main_ws / "memory" / "MEMORY.md").write_text("# Durable Memory\n\n- 일반 선호만 있음\n", encoding="utf-8")
+            out3 = await router.handle_event(
+                Event(
+                    source="android",
+                    kind="android.notification.posted",
+                    title="📱 [토스] 출석하고 1원",
+                    body="지금 쉐어링크 출석하면 1원 받을 수 있어요.",
+                    trust=TrustLevel.UNTRUSTED,
+                )
+            )
+            assert out3 is None
+            assert main_pipe.turns_in_session == 1
+            assert triage_pipe.turns_in_session == 1
+            assert triage_pipe.pid != triage_pid_after_add
+        finally:
+            await main_pipe.stop()
+            await triage_pipe.stop()
             store.close()
 
     asyncio.run(_run())

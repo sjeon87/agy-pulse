@@ -429,11 +429,20 @@ class PulseDaemon:
                 acc_state = "연결됨" if data.get("accessibility_service_connected") else "미연결"
                 fg = str(data.get("foreground_package") or "").strip()
                 acc_line = f" | 접근성: {acc_state}" + (f" ({fg})" if fg else "")
+            nf = data.get("notification_filter")
+            nf_line = ""
+            if isinstance(nf, dict):
+                nf_mode = str(nf.get("mode") or "").lower()
+                nf_cnt = int(nf.get("package_count") or 0)
+                if nf_mode == "allowlist":
+                    nf_line = f"\n• 알림 필터: 허용 목록 (선택 {nf_cnt}개)"
+                elif nf_mode == "blocklist":
+                    nf_line = f"\n• 알림 필터: 차단 목록 (제외 {nf_cnt}개)"
             return (
                 f"📱 {res['device_name']} 실시간 상태\n"
                 f"• 배터리: {data.get('battery_pct', '?')}% ({'충전 중' if data.get('is_charging') else '배터리'})\n"
                 f"• 네트워크: {data.get('network_type', '?')} | 화면: {'ON' if data.get('screen_on') else 'OFF'} | 벨소리: {data.get('ringer_mode', '?')}\n"
-                f"• 알림 리스너: {'연결됨' if data.get('notification_listener_connected') else '미연결'}{acc_line}\n"
+                f"• 알림 리스너: {'연결됨' if data.get('notification_listener_connected') else '미연결'}{acc_line}{nf_line}\n"
                 f"• 원격 행동: {act_desc}"
             )
 

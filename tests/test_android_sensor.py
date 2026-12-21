@@ -683,12 +683,20 @@ def test_android_chat_attachments_sync_proactive_and_approval_roundtrip(tmp_path
                         "ringer_mode": "vibrate",
                         "notification_listener_connected": True,
                         "actions_enabled": False,
+                        "notification_filter": {
+                            "mode": "allowlist",
+                            "package_count": 2,
+                            "ignore_ongoing": True,
+                            "ignore_group_summary": True,
+                            "packages": ["com.kakao.talk", "viva.republica.toss"],
+                        },
                     },
                 }
             )
             and_status_reply = await ws.recv_json(timeout=2.0)
             assert and_status_reply["type"] == "chat_message"
             assert "64%" in and_status_reply["text"]
+            assert "허용 목록 (선택 2개)" in and_status_reply["text"]
 
             # 2. Chat message with attachment (sanitizes path traversal!)
             raw_bytes = b"hello android attachment"
