@@ -172,11 +172,13 @@ fun PulseSwitch(
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
     accentColor: Color = PulseThemeColors.accent,
+    enabled: Boolean = true,
 ) {
     val c = PulseThemeColors
     Switch(
         checked = checked,
         onCheckedChange = onCheckedChange,
+        enabled = enabled,
         colors = SwitchDefaults.colors(
             checkedThumbColor = Color.White,
             checkedTrackColor = accentColor,
@@ -184,6 +186,12 @@ fun PulseSwitch(
             uncheckedThumbColor = c.textSecondary,
             uncheckedTrackColor = c.surfaceElevated,
             uncheckedBorderColor = c.borderStrong,
+            disabledCheckedThumbColor = Color.White.copy(alpha = 0.6f),
+            disabledCheckedTrackColor = accentColor.copy(alpha = 0.35f),
+            disabledCheckedBorderColor = accentColor.copy(alpha = 0.35f),
+            disabledUncheckedThumbColor = c.textMuted.copy(alpha = 0.6f),
+            disabledUncheckedTrackColor = c.surfaceSubtle,
+            disabledUncheckedBorderColor = c.border,
         ),
     )
 }

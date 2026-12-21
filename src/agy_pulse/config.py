@@ -111,6 +111,30 @@ class PolicyConfig:
     deny_path_patterns: list[str] = field(default_factory=list)
 
 
+VALID_QUIET_HOURS_MODES = ("digest", "silent")
+
+
+def normalize_quiet_hours_time(value: str) -> str:
+    """Validate and normalize an HH:MM 24-hour clock string."""
+    raw = str(value or "").strip()
+    parts = raw.split(":")
+    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        raise ValueError(f"Invalid HH:MM time: {value!r}")
+    hour = int(parts[0])
+    minute = int(parts[1])
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        raise ValueError(f"Time out of range (00:00-23:59): {value!r}")
+    return f"{hour:02d}:{minute:02d}"
+
+
+def normalize_quiet_hours_mode(value: str) -> str:
+    """Validate and normalize quiet hours delivery mode ('digest' or 'silent')."""
+    mode = str(value or "").strip().lower()
+    if mode not in VALID_QUIET_HOURS_MODES:
+        raise ValueError(f"Unsupported quiet_hours_mode: {value!r} (expected one of {', '.join(VALID_QUIET_HOURS_MODES)})")
+    return mode
+
+
 @dataclass
 class RouterConfig:
     timezone: str = "Asia/Seoul"
@@ -120,6 +144,7 @@ class RouterConfig:
     quiet_hours_start: str = "23:00"  # HH:MM, empty to disable
     quiet_hours_end: str = "07:30"
     quiet_hours_enabled: bool = False
+    quiet_hours_mode: str = "digest"  # digest | silent
     send_typing_action: bool = True
 
 
@@ -418,6 +443,7 @@ cooldown_seconds = 30.0
 quiet_hours_enabled = false
 quiet_hours_start = "23:00"
 quiet_hours_end = "07:30"
+quiet_hours_mode = "digest"     # digest (버퍼 보류) | silent (채팅 무음 기록)
 send_typing_action = true
 
 [telegram]

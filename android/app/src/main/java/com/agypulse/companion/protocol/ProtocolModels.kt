@@ -21,6 +21,20 @@ object ProtocolConstants {
     const val VERSION = 1
 }
 
+object QuietHoursModes {
+    const val DIGEST = "digest"
+    const val SILENT = "silent"
+}
+
+data class QuietHoursPrefs(
+    val enabled: Boolean = false,
+    val start: String = "23:00",
+    val end: String = "07:30",
+    val mode: String = QuietHoursModes.DIGEST,
+    val timezone: String = "Asia/Seoul",
+    val activeNow: Boolean = false,
+)
+
 val PulseJson: Json = Json {
     ignoreUnknownKeys = true
     encodeDefaults = true
@@ -100,6 +114,13 @@ sealed interface IncomingServerFrame {
         val sessionId: String,
         val serverVersion: String,
         val heartbeatIntervalSec: Int,
+        val quietHours: QuietHoursPrefs? = null,
+    ) : IncomingServerFrame
+
+    data class DaemonPrefs(
+        val quietHours: QuietHoursPrefs? = null,
+        val ok: Boolean = true,
+        val error: String = "",
     ) : IncomingServerFrame
 
     data class EventAck(
@@ -128,6 +149,7 @@ sealed interface IncomingServerFrame {
         val text: String,
         val replyToClientMsgId: String?,
         val isProactive: Boolean,
+        val silent: Boolean = false,
         val timestampMs: Long,
     ) : IncomingServerFrame
 
@@ -315,6 +337,30 @@ object ProtocolCodec {
         put("receive_proactive", receiveProactive)
     }.toString()
 
+    fun encodeDaemonPrefsGet(): String = buildJsonObject {
+        put("v", ProtocolConstants.VERSION)
+        put("type", "daemon_prefs_get")
+    }.toString()
+
+    fun encodeDaemonPrefsSet(
+        enabled: Boolean,
+        start: String,
+        end: String,
+        mode: String,
+    ): String = buildJsonObject {
+        put("v", ProtocolConstants.VERSION)
+        put("type", "daemon_prefs_set")
+        put(
+            "quiet_hours",
+            buildJsonObject {
+                put("enabled", enabled)
+                put("start", start)
+                put("end", end)
+                put("mode", mode)
+            },
+        )
+    }.toString()
+
     fun encodeApprovalDecision(approvalId: String, approved: Boolean, always: Boolean = false): String = buildJsonObject {
         put("v", ProtocolConstants.VERSION)
         put("type", "approval_decision")
@@ -335,14 +381,41 @@ object ProtocolCodec {
         put("ts_ms", tsMs)
     }.toString()
 
+    private fun parseQuietHours(obj: JsonObject?): QuietHoursPrefs? {
+        if (obj == null) return null
+        val start = obj["start"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "23:00"
+        val end = obj["end"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "07:30"
+        val rawMode = obj["mode"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
+        val mode = if (rawMode == QuietHoursModes.SILENT) QuietHoursModes.SILENT else QuietHoursModes.DIGEST
+        return QuietHoursPrefs(
+            enabled = obj["enabled"]?.jsonPrimitive?.booleanOrNull ?: false,
+            start = start,
+            end = end,
+            mode = mode,
+            timezone = obj["timezone"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "Asia/Seoul",
+            activeNow = obj["active_now"]?.jsonPrimitive?.booleanOrNull ?: false,
+        )
+    }
+
     fun decodeServerFrame(raw: String): IncomingServerFrame {
         val obj = PulseJson.parseToJsonElement(raw).jsonObject
         val type = obj["type"]?.jsonPrimitive?.contentOrNull?.lowercase().orEmpty()
         return when (type) {
-            "hello_ack" -> IncomingServerFrame.HelloAck(
-                sessionId = obj["session_id"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                serverVersion = obj["server_version"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-                heartbeatIntervalSec = obj["heartbeat_interval_sec"]?.jsonPrimitive?.intOrNull ?: 30,
+            "hello_ack" -> {
+                val prefsObj = obj["daemon_prefs"] as? JsonObject
+                val qhObj = prefsObj?.get("quiet_hours") as? JsonObject
+                IncomingServerFrame.HelloAck(
+                    sessionId = obj["session_id"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    serverVersion = obj["server_version"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    heartbeatIntervalSec = obj["heartbeat_interval_sec"]?.jsonPrimitive?.intOrNull ?: 30,
+                    quietHours = parseQuietHours(qhObj),
+                )
+            }
+
+            "daemon_prefs" -> IncomingServerFrame.DaemonPrefs(
+                quietHours = parseQuietHours(obj["quiet_hours"] as? JsonObject),
+                ok = obj["ok"]?.jsonPrimitive?.booleanOrNull ?: true,
+                error = obj["error"]?.jsonPrimitive?.contentOrNull.orEmpty(),
             )
 
             "event_ack" -> IncomingServerFrame.EventAck(
@@ -378,6 +451,7 @@ object ProtocolCodec {
                 text = obj["text"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                 replyToClientMsgId = obj["reply_to_client_msg_id"]?.jsonPrimitive?.contentOrNull,
                 isProactive = obj["is_proactive"]?.jsonPrimitive?.booleanOrNull ?: false,
+                silent = obj["silent"]?.jsonPrimitive?.booleanOrNull ?: false,
                 timestampMs = obj["timestamp_ms"]?.jsonPrimitive?.longOrNull ?: System.currentTimeMillis(),
             )
 

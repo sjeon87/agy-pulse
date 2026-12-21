@@ -42,6 +42,8 @@ _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 ChatCommandHandler = Callable[[str, str, str], Awaitable[str | None]]
 ApprovalDecisionHandler = Callable[..., Awaitable[str]]
 PendingApprovalsProvider = Callable[[], list[ApprovalRequest]]
+DaemonPrefsProvider = Callable[[], dict[str, Any]]
+DaemonPrefsUpdateHandler = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
 
 _PRIORITY_MAP = {
     "low": Priority.LOW,
@@ -136,6 +138,8 @@ class AndroidSensor(Sensor):
         on_chat_command: ChatCommandHandler | None = None,
         on_approval_decision: ApprovalDecisionHandler | None = None,
         get_pending_approvals: PendingApprovalsProvider | None = None,
+        get_daemon_prefs: DaemonPrefsProvider | None = None,
+        on_daemon_prefs_update: DaemonPrefsUpdateHandler | None = None,
     ) -> None:
         self.cfg = cfg
         self.store = store
@@ -144,6 +148,8 @@ class AndroidSensor(Sensor):
         self.on_chat_command = on_chat_command
         self.on_approval_decision = on_approval_decision
         self.get_pending_approvals = get_pending_approvals
+        self.get_daemon_prefs = get_daemon_prefs
+        self.on_daemon_prefs_update = on_daemon_prefs_update
         self._emit: EmitFn | None = None
         self._ws_server: asyncio.AbstractServer | None = None
         self._ipc_server: asyncio.AbstractServer | None = None
@@ -436,17 +442,18 @@ class AndroidSensor(Sensor):
             self._fail_pending_commands(old, "Replaced by newer connection from same device")
             await old.ws.close(1001, "Replaced by newer session")
 
-        await ws.send_json(
-            {
-                "v": PROTOCOL_VERSION,
-                "type": "hello_ack",
-                "server": "agy-pulse",
-                "server_version": __version__,
-                "protocol_version": PROTOCOL_VERSION,
-                "session_id": session_id,
-                "heartbeat_interval_sec": int(self.cfg.heartbeat_interval_seconds),
-            }
-        )
+        hello_ack: dict[str, Any] = {
+            "v": PROTOCOL_VERSION,
+            "type": "hello_ack",
+            "server": "agy-pulse",
+            "server_version": __version__,
+            "protocol_version": PROTOCOL_VERSION,
+            "session_id": session_id,
+            "heartbeat_interval_sec": int(self.cfg.heartbeat_interval_seconds),
+        }
+        if self.get_daemon_prefs is not None:
+            hello_ack["daemon_prefs"] = self.get_daemon_prefs()
+        await ws.send_json(hello_ack)
         self.store.audit(
             "android.connected",
             device_id,
@@ -571,6 +578,23 @@ class AndroidSensor(Sensor):
             await self._handle_approval_decision(sess, msg)
             return
 
+        if mtype == "daemon_prefs_get":
+            prefs = self.get_daemon_prefs() if self.get_daemon_prefs is not None else {}
+            await sess.ws.send_json(
+                {
+                    "v": PROTOCOL_VERSION,
+                    "type": "daemon_prefs",
+                    **prefs,
+                    "ok": True,
+                    "error": "",
+                }
+            )
+            return
+
+        if mtype == "daemon_prefs_set":
+            await self._handle_daemon_prefs_set(sess, msg)
+            return
+
         log.debug("Ignoring unknown Android WS message type=%r from %s", mtype, sess.device_id)
 
     # --- Chat & Inline Approval handlers ---
@@ -621,6 +645,7 @@ class AndroidSensor(Sensor):
             "text": rec.text,
             "reply_to_client_msg_id": rec.reply_to_client_msg_id,
             "is_proactive": rec.is_proactive,
+            "silent": rec.silent,
             "timestamp_ms": rec.created_at_ms,
         }
 
@@ -834,6 +859,51 @@ class AndroidSensor(Sensor):
             result_msg,
         )
 
+    async def _handle_daemon_prefs_set(self, sess: AndroidDeviceSession, msg: dict[str, Any]) -> None:
+        if self.on_daemon_prefs_update is None:
+            current = self.get_daemon_prefs() if self.get_daemon_prefs is not None else {}
+            await sess.ws.send_json(
+                {
+                    "v": PROTOCOL_VERSION,
+                    "type": "daemon_prefs",
+                    **current,
+                    "ok": False,
+                    "error": "Daemon preferences update is not supported",
+                }
+            )
+            return
+        try:
+            updated = await self.on_daemon_prefs_update(sess.device_id, msg)
+        except Exception as exc:
+            current = self.get_daemon_prefs() if self.get_daemon_prefs is not None else {}
+            log.warning("Rejected Android daemon_prefs_set from %s: %s", sess.device_id, exc)
+            await sess.ws.send_json(
+                {
+                    "v": PROTOCOL_VERSION,
+                    "type": "daemon_prefs",
+                    **current,
+                    "ok": False,
+                    "error": str(exc),
+                }
+            )
+            return
+        await self.broadcast_daemon_prefs(updated)
+
+    async def broadcast_daemon_prefs(self, prefs: dict[str, Any] | None = None) -> None:
+        data = prefs if prefs is not None else (self.get_daemon_prefs() if self.get_daemon_prefs is not None else {})
+        frame = {
+            "v": PROTOCOL_VERSION,
+            "type": "daemon_prefs",
+            **data,
+            "ok": True,
+            "error": "",
+        }
+        for sess in list(self._sessions.values()):
+            try:
+                await sess.ws.send_json(frame)
+            except Exception as exc:
+                log.debug("Failed to push daemon_prefs to %s: %s", sess.device_id, exc)
+
     async def publish_chat_message(
         self,
         *,
@@ -845,6 +915,7 @@ class AndroidSensor(Sensor):
         device_id: str | None = None,
         reply_to_client_msg_id: str | None = None,
         is_proactive: bool = False,
+        silent: bool = False,
     ) -> AndroidChatRecord:
         """Persist a chat/proactive message and push it over live WebSocket sessions."""
         rec = self.store.add_chat_message(
@@ -856,6 +927,7 @@ class AndroidSensor(Sensor):
             device_id=device_id,
             reply_to_client_msg_id=reply_to_client_msg_id,
             is_proactive=is_proactive,
+            silent=silent,
         )
         frame = self._chat_record_to_frame(rec)
         targets = (

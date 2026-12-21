@@ -1,5 +1,7 @@
 package com.agypulse.companion.bridge
 
+import com.agypulse.companion.protocol.QuietHoursModes
+
 enum class ConnectionStatus {
     STOPPED,
     CONNECTING,
@@ -13,6 +15,18 @@ data class TypingIndicatorState(
     val label: String = "",
 )
 
+data class DaemonQuietHoursState(
+    val synced: Boolean = false,
+    val enabled: Boolean = false,
+    val start: String = "23:00",
+    val end: String = "07:30",
+    val mode: String = QuietHoursModes.DIGEST,
+    val timezone: String = "Asia/Seoul",
+    val activeNow: Boolean = false,
+    val saving: Boolean = false,
+    val lastError: String = "",
+)
+
 data class BridgeRuntimeState(
     val status: ConnectionStatus = ConnectionStatus.STOPPED,
     val sessionId: String = "",
@@ -24,4 +38,5 @@ data class BridgeRuntimeState(
     val listenerConnected: Boolean = false,
     val accessibilityConnected: Boolean = false,
     val typing: TypingIndicatorState = TypingIndicatorState(),
+    val quietHours: DaemonQuietHoursState = DaemonQuietHoursState(),
 )

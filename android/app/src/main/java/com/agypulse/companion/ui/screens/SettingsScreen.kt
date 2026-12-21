@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -19,11 +20,15 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.Bedtime
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -34,7 +39,12 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TimePicker
+import androidx.compose.material3.TimePickerDefaults
+import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -42,6 +52,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
@@ -49,24 +60,38 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import com.agypulse.companion.bridge.BridgeRuntimeState
+import com.agypulse.companion.bridge.ConnectionStatus
+import com.agypulse.companion.bridge.DaemonQuietHoursState
 import com.agypulse.companion.data.ActionPermissionKeys
 import com.agypulse.companion.data.BridgeSettings
+import com.agypulse.companion.protocol.QuietHoursModes
 import com.agypulse.companion.ui.components.GlobalActionToggleRow
+import com.agypulse.companion.ui.components.PulseBadge
 import com.agypulse.companion.ui.components.PulseCard
 import com.agypulse.companion.ui.components.PulseSectionHeader
 import com.agypulse.companion.ui.components.PulseSwitch
 import com.agypulse.companion.ui.theme.PulseThemeColors
+import java.util.Locale
 import kotlin.math.roundToInt
+
+private enum class QuietTimeTarget {
+    START,
+    END,
+}
 
 @Composable
 fun SettingsScreen(
     settings: BridgeSettings,
+    bridgeState: BridgeRuntimeState,
     healthTestStatus: String?,
     onSaveConnection: (url: String, token: String, deviceName: String) -> Unit,
     onTestHealth: (url: String, token: String) -> Unit,
     onToggleGlobalAction: (actionName: String, allowed: Boolean) -> Unit,
     onOpenAppPermissions: () -> Unit,
     onToggleProactiveAlerts: (Boolean) -> Unit,
+    onUpdateQuietHours: (enabled: Boolean, start: String, end: String, mode: String) -> Unit,
+    onRefreshDaemonPrefs: () -> Unit,
     onUpdateSettings: ((BridgeSettings) -> BridgeSettings) -> Unit,
 ) {
     val c = PulseThemeColors
@@ -77,6 +102,16 @@ fun SettingsScreen(
     var savedBanner by remember { mutableStateOf(false) }
     var batteryThreshold by remember(settings.lowBatteryThreshold) {
         mutableIntStateOf(settings.lowBatteryThreshold)
+    }
+    var pickingQuietTime by remember { mutableStateOf<QuietTimeTarget?>(null) }
+
+    val isConnected = bridgeState.status == ConnectionStatus.CONNECTED
+    val quietHours = bridgeState.quietHours
+
+    LaunchedEffect(isConnected, quietHours.synced) {
+        if (isConnected && !quietHours.synced) {
+            onRefreshDaemonPrefs()
+        }
     }
 
     val overrideCount = settings.customOverrideAppCount()
@@ -103,11 +138,29 @@ fun SettingsScreen(
             Column {
                 Text("설정", style = MaterialTheme.typography.headlineSmall, color = c.textPrimary)
                 Text(
-                    text = "연결 · 전역/앱별 행동 보안 · 센서 동작",
+                    text = "방해 금지 · 연결 · 전역/앱별 행동 보안 · 센서 동작",
                     style = MaterialTheme.typography.labelMedium,
                     color = c.textMuted,
                 )
             }
+        }
+
+        // 1. Daemon Quiet Hours (real-time bidirectional sync)
+        item {
+            QuietHoursSection(
+                quietHours = quietHours,
+                isConnected = isConnected,
+                onToggleEnabled = { enabled ->
+                    onUpdateQuietHours(enabled, quietHours.start, quietHours.end, quietHours.mode)
+                },
+                onPickStart = { pickingQuietTime = QuietTimeTarget.START },
+                onPickEnd = { pickingQuietTime = QuietTimeTarget.END },
+                onSelectMode = { mode ->
+                    if (mode != quietHours.mode) {
+                        onUpdateQuietHours(quietHours.enabled, quietHours.start, quietHours.end, mode)
+                    }
+                },
+            )
         }
 
         // 1. Granular Global Action Security (separate switches for Reply / Dismiss / Open)
@@ -336,7 +389,361 @@ fun SettingsScreen(
 
         item { Spacer(Modifier.height(10.dp)) }
     }
+
+    pickingQuietTime?.let { target ->
+        val (initHour, initMin) = when (target) {
+            QuietTimeTarget.START -> parseHhMm(quietHours.start, 23, 0)
+            QuietTimeTarget.END -> parseHhMm(quietHours.end, 7, 30)
+        }
+        QuietTimePickerDialog(
+            title = if (target == QuietTimeTarget.START) "방해 금지 시작 시각" else "방해 금지 종료 시각",
+            initialHour = initHour,
+            initialMinute = initMin,
+            onDismiss = { pickingQuietTime = null },
+            onConfirm = { h, m ->
+                val formatted = formatHhMm(h, m)
+                val nextStart = if (target == QuietTimeTarget.START) formatted else quietHours.start
+                val nextEnd = if (target == QuietTimeTarget.END) formatted else quietHours.end
+                pickingQuietTime = null
+                onUpdateQuietHours(quietHours.enabled, nextStart, nextEnd, quietHours.mode)
+            },
+        )
+    }
 }
+
+private data class QuietBadgeStyle(
+    val text: String,
+    val textColor: Color,
+    val bgColor: Color,
+    val borderColor: Color,
+)
+
+@Composable
+private fun QuietHoursSection(
+    quietHours: DaemonQuietHoursState,
+    isConnected: Boolean,
+    onToggleEnabled: (Boolean) -> Unit,
+    onPickStart: () -> Unit,
+    onPickEnd: () -> Unit,
+    onSelectMode: (String) -> Unit,
+) {
+    val c = PulseThemeColors
+    val canEdit = isConnected && !quietHours.saving
+
+    val badge = when {
+        !isConnected -> QuietBadgeStyle("데몬 미연결", c.textMuted, c.surfaceElevated, c.border)
+        quietHours.saving -> QuietBadgeStyle("동기화 중…", c.amber, c.amberSoft, c.amberBorder)
+        !quietHours.synced -> QuietBadgeStyle("불러오는 중", c.textSecondary, c.surfaceElevated, c.border)
+        quietHours.enabled && quietHours.activeNow -> QuietBadgeStyle("적용 중", c.accent, c.accentSoft, c.accentBorder)
+        quietHours.enabled -> QuietBadgeStyle("활성", c.emerald, c.emeraldSoft, c.emeraldBorder)
+        else -> QuietBadgeStyle("꺼짐", c.textMuted, c.surfaceElevated, c.border)
+    }
+
+    PulseSectionHeader(
+        title = "방해 금지 시간 (Quiet Hours)",
+        subtitle = "지정 시간대 프로액티브 보고를 보류하거나 무음으로 기록합니다",
+        trailing = {
+            PulseBadge(
+                text = badge.text,
+                textColor = badge.textColor,
+                bgColor = badge.bgColor,
+                borderColor = badge.borderColor,
+            )
+        },
+    )
+    Spacer(Modifier.height(8.dp))
+    PulseCard(contentPadding = 16.dp) {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(if (quietHours.enabled) c.accentSoft else c.surfaceElevated)
+                            .border(
+                                1.dp,
+                                if (quietHours.enabled) c.accentBorder else c.border,
+                                RoundedCornerShape(11.dp),
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Bedtime,
+                            contentDescription = null,
+                            tint = if (quietHours.enabled) c.accent else c.textMuted,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column {
+                        Text(
+                            text = "방해 금지 시간 사용",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = c.textPrimary,
+                        )
+                        Text(
+                            text = if (quietHours.synced) {
+                                "${quietHours.start} ~ ${quietHours.end} · ${quietHours.timezone}"
+                            } else if (isConnected) {
+                                "데몬 설정 동기화 중…"
+                            } else {
+                                "데몬 연결 시 현재 설정이 동기화됩니다"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = c.textSecondary,
+                        )
+                    }
+                }
+                Spacer(Modifier.width(10.dp))
+                PulseSwitch(
+                    checked = quietHours.enabled,
+                    onCheckedChange = onToggleEnabled,
+                    accentColor = c.accent,
+                    enabled = canEdit,
+                )
+            }
+
+            HorizontalDivider(color = c.border)
+
+            // Start / End time pickers
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .alpha(if (canEdit) 1f else 0.55f),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                QuietTimeChip(
+                    label = "시작 시각",
+                    value = quietHours.start,
+                    enabled = canEdit,
+                    onClick = onPickStart,
+                    modifier = Modifier.weight(1f),
+                )
+                QuietTimeChip(
+                    label = "종료 시각",
+                    value = quietHours.end,
+                    enabled = canEdit,
+                    onClick = onPickEnd,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+
+            HorizontalDivider(color = c.border)
+
+            // Mode selector: digest (버퍼 보류) vs silent (무음 기록)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .alpha(if (canEdit) 1f else 0.55f),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "방해 금지 중 프로액티브 보고 처리",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = c.textPrimary,
+                )
+                QuietHoursModeSelector(
+                    selectedMode = quietHours.mode,
+                    enabled = canEdit,
+                    onSelect = onSelectMode,
+                )
+                Text(
+                    text = if (quietHours.mode == QuietHoursModes.SILENT) {
+                        "무음 기록: 보고를 채팅 기록에 즉시 남기되 안드로이드 푸시 알림(소리·진동·팝업)과 텔레그램 알림음만 억제합니다."
+                    } else {
+                        "버퍼 보류: 보고를 다이제스트 버퍼에 모아두고 /digest 또는 예약 브리핑 시 한 번에 전달합니다. 긴급(critical) 알림과 직접 채팅 응답은 즉시 전달됩니다."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = c.textSecondary,
+                )
+            }
+
+            if (quietHours.lastError.isNotBlank()) {
+                Text(
+                    text = "⚠️ ${quietHours.lastError}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = c.crimson,
+                )
+            } else if (!isConnected) {
+                Text(
+                    text = "데몬과 연결되어 있을 때 방해 금지 설정을 실시간으로 변경할 수 있습니다.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = c.textMuted,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuietTimeChip(
+    label: String,
+    value: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val c = PulseThemeColors
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(c.surfaceSubtle)
+            .border(1.dp, c.border, RoundedCornerShape(14.dp))
+            .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = c.textMuted,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace),
+                fontWeight = FontWeight.Bold,
+                color = c.textPrimary,
+            )
+        }
+        Icon(
+            imageVector = Icons.Default.Schedule,
+            contentDescription = label,
+            tint = if (enabled) c.accent else c.textMuted,
+            modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
+@Composable
+private fun QuietHoursModeSelector(
+    selectedMode: String,
+    enabled: Boolean,
+    onSelect: (String) -> Unit,
+) {
+    val c = PulseThemeColors
+    val options = listOf(
+        QuietHoursModes.DIGEST to "버퍼 보류",
+        QuietHoursModes.SILENT to "무음 기록",
+    )
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(c.surfaceSubtle)
+            .border(1.dp, c.border, RoundedCornerShape(12.dp))
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        options.forEach { (mode, label) ->
+            val selected = selectedMode == mode
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(if (selected) c.accentSoft else Color.Transparent)
+                    .then(
+                        if (selected) {
+                            Modifier.border(1.dp, c.accentBorder, RoundedCornerShape(9.dp))
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .then(if (enabled) Modifier.clickable { onSelect(mode) } else Modifier)
+                    .padding(vertical = 9.dp, horizontal = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                    color = if (selected) c.accent else c.textMuted,
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun QuietTimePickerDialog(
+    title: String,
+    initialHour: Int,
+    initialMinute: Int,
+    onDismiss: () -> Unit,
+    onConfirm: (hour: Int, minute: Int) -> Unit,
+) {
+    val c = PulseThemeColors
+    val state = rememberTimePickerState(
+        initialHour = initialHour,
+        initialMinute = initialMinute,
+        is24Hour = true,
+    )
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = c.surface,
+        titleContentColor = c.textPrimary,
+        textContentColor = c.textPrimary,
+        title = {
+            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        },
+        text = {
+            Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                TimePicker(
+                    state = state,
+                    colors = TimePickerDefaults.colors(
+                        clockDialColor = c.surfaceSubtle,
+                        selectorColor = c.accent,
+                        containerColor = c.surface,
+                        timeSelectorSelectedContainerColor = c.accentSoft,
+                        timeSelectorUnselectedContainerColor = c.surfaceSubtle,
+                        timeSelectorSelectedContentColor = c.accent,
+                        timeSelectorUnselectedContentColor = c.textPrimary,
+                        clockDialSelectedContentColor = Color.White,
+                        clockDialUnselectedContentColor = c.textPrimary,
+                    ),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(state.hour, state.minute) },
+                colors = ButtonDefaults.buttonColors(containerColor = c.accent, contentColor = Color.White),
+                shape = RoundedCornerShape(10.dp),
+            ) {
+                Text("적용", fontWeight = FontWeight.SemiBold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("취소", color = c.textSecondary)
+            }
+        },
+    )
+}
+
+private fun parseHhMm(raw: String, fallbackHour: Int, fallbackMinute: Int): Pair<Int, Int> {
+    val parts = raw.trim().split(":")
+    if (parts.size != 2) return fallbackHour to fallbackMinute
+    val h = parts[0].toIntOrNull()?.takeIf { it in 0..23 } ?: return fallbackHour to fallbackMinute
+    val m = parts[1].toIntOrNull()?.takeIf { it in 0..59 } ?: return fallbackHour to fallbackMinute
+    return h to m
+}
+
+private fun formatHhMm(hour: Int, minute: Int): String =
+    String.format(Locale.US, "%02d:%02d", hour.coerceIn(0, 23), minute.coerceIn(0, 59))
 
 @Composable
 private fun SettingsToggleRow(

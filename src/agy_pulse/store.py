@@ -61,6 +61,7 @@ class AndroidChatRecord:
     client_msg_id: str | None = None
     reply_to_client_msg_id: str | None = None
     is_proactive: bool = False
+    silent: bool = False
     created_at_ms: int = 0
 
 
@@ -152,6 +153,7 @@ class PulseStore:
                     text TEXT NOT NULL,
                     reply_to_client_msg_id TEXT,
                     is_proactive INTEGER NOT NULL DEFAULT 0,
+                    silent INTEGER NOT NULL DEFAULT 0,
                     created_at_ms INTEGER NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_android_chat_seq ON android_chat_messages(seq);
@@ -170,6 +172,15 @@ class PulseStore:
                     ON tool_allowlist(rule_type, pattern);
                 """
             )
+            # Safe schema migration for existing DBs created before `silent` column existed
+            cols = {
+                str(row["name"])
+                for row in self._conn.execute("PRAGMA table_info(android_chat_messages)").fetchall()
+            }
+            if "silent" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE android_chat_messages ADD COLUMN silent INTEGER NOT NULL DEFAULT 0"
+                )
 
     def close(self) -> None:
         with self._lock:
@@ -398,6 +409,7 @@ class PulseStore:
         client_msg_id: str | None = None,
         reply_to_client_msg_id: str | None = None,
         is_proactive: bool = False,
+        silent: bool = False,
         message_id: str | None = None,
         created_at_ms: int | None = None,
     ) -> AndroidChatRecord:
@@ -408,8 +420,8 @@ class PulseStore:
                 """
                 INSERT INTO android_chat_messages(
                     message_id, client_msg_id, device_id, role, source, kind,
-                    title, text, reply_to_client_msg_id, is_proactive, created_at_ms
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    title, text, reply_to_client_msg_id, is_proactive, silent, created_at_ms
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     mid,
@@ -422,6 +434,7 @@ class PulseStore:
                     text,
                     reply_to_client_msg_id,
                     1 if is_proactive else 0,
+                    1 if silent else 0,
                     ts_ms,
                 ),
             )
@@ -445,6 +458,7 @@ class PulseStore:
             client_msg_id=client_msg_id,
             reply_to_client_msg_id=reply_to_client_msg_id,
             is_proactive=is_proactive,
+            silent=silent,
             created_at_ms=ts_ms,
         )
 
@@ -489,6 +503,7 @@ class PulseStore:
                     client_msg_id=str(r["client_msg_id"]) if r["client_msg_id"] else None,
                     reply_to_client_msg_id=str(r["reply_to_client_msg_id"]) if r["reply_to_client_msg_id"] else None,
                     is_proactive=bool(r["is_proactive"]),
+                    silent=bool(r["silent"]),
                     created_at_ms=int(r["created_at_ms"]),
                 )
                 for r in rows

@@ -32,9 +32,12 @@
 | Android → Daemon | `command_result` | `command` 실행 결과 또는 표준 에러 코드 응답 |
 | Android → Daemon | `chat_send` | 사용자 채팅 메시지 / 슬래시 명령 / 첨부파일(base64) 전송 |
 | Daemon → Android | `chat_ack` | 채팅 메시지 수신 확인 및 서버 시퀀스 번호(`seq`) 반환 |
-| Daemon → Android | `chat_message` | 에이전트 응답·슬래시 명령 출력·프로액티브 알림/브리핑 전달 |
+| Daemon → Android | `chat_message` | 에이전트 응답·슬래시 명령 출력·프로액티브 알림/브리핑 전달 (`silent: true` 시 앱 채팅 기록만 저장하고 푸시 알림 억제) |
 | Android → Daemon | `chat_sync` | 재연결 시 누락된 채팅 메시지(`after_seq`) 및 대기 중 승인 카드 동기화 요청 |
 | Android → Daemon | `chat_prefs` | 프로액티브 알림 수신 여부(`receive_proactive`) 실시간 변경 |
+| Android → Daemon | `daemon_prefs_get` | 데몬의 현재 런타임 설정(Quiet Hours 등) 조회 요청 |
+| Android → Daemon | `daemon_prefs_set` | 데몬의 방해 금지 시간(`quiet_hours`: `enabled`, `start`, `end`, `mode`) 실시간 변경 |
+| Daemon → Android | `daemon_prefs` | 데몬의 현재 방해 금지 시간 설정 응답·브로드캐스트 (`ok`, `error` 포함) |
 | Daemon → Android | `chat_typing` | 에이전트 생각 중/도구 승인 대기 인디케이터 |
 | Daemon → Android | `approval_request` | `PreToolUse` 도구 실행 인라인 승인 요청 카드 (`can_always_allow`, `allow_rule_label`, `allow_rule_scope` 포함) |
 | Android → Daemon | `approval_decision` | 사용자의 승인/항상 허용(`always: true`)/거절 선택 전송 (텔레그램과 실시간 양방향 동기화) |
@@ -202,7 +205,53 @@
   "server_version": "0.1.0",
   "protocol_version": 1,
   "session_id": "asess_a1b2c3d4",
-  "heartbeat_interval_sec": 30
+  "heartbeat_interval_sec": 30,
+  "daemon_prefs": {
+    "quiet_hours": {
+      "enabled": true,
+      "start": "23:30",
+      "end": "07:30",
+      "mode": "digest",
+      "timezone": "Asia/Seoul",
+      "active_now": false
+    }
+  }
+}
+```
+
+`quiet_hours.mode`:
+- `"digest"`: 방해 금지 시간 중 비긴급 프로액티브 보고를 `digest_items` 버퍼에 보류
+- `"silent"`: 방해 금지 시간 중 비긴급 프로액티브 보고를 채팅 기록에 즉시 남기되 `chat_message.silent = true`(안드로이드 푸시 알림 억제) 및 텔레그램 `disable_notification = true`로 전달
+
+`daemon_prefs_set` (Android → Daemon) & `daemon_prefs` (Daemon → Android):
+
+```json
+{
+  "v": 1,
+  "type": "daemon_prefs_set",
+  "quiet_hours": {
+    "enabled": true,
+    "start": "23:30",
+    "end": "07:30",
+    "mode": "silent"
+  }
+}
+```
+
+```json
+{
+  "v": 1,
+  "type": "daemon_prefs",
+  "quiet_hours": {
+    "enabled": true,
+    "start": "23:30",
+    "end": "07:30",
+    "mode": "silent",
+    "timezone": "Asia/Seoul",
+    "active_now": true
+  },
+  "ok": true,
+  "error": ""
 }
 ```
 

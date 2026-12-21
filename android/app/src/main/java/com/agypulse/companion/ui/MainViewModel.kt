@@ -233,6 +233,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         app.bridgeCoordinator.pushProactivePreference(enabled)
     }
 
+    fun updateDaemonQuietHours(enabled: Boolean, start: String, end: String, mode: String) {
+        app.bridgeCoordinator.updateDaemonQuietHours(
+            enabled = enabled,
+            start = start,
+            end = end,
+            mode = mode,
+        )
+    }
+
+    fun refreshDaemonPrefs() {
+        app.bridgeCoordinator.requestDaemonPrefs()
+    }
+
     fun setGlobalActionAllowed(actionName: String, allowed: Boolean) {
         app.settingsRepository.update { it.withGlobalAction(actionName, allowed) }
         app.deviceStateMonitor.refresh(forcePush = true)

@@ -135,6 +135,7 @@ class PulseBridgeCoordinator(
                 sessionId = "",
                 reconnectAttempt = 0,
                 typing = TypingIndicatorState(),
+                quietHours = it.quietHours.copy(saving = false),
             )
         }
     }
@@ -362,6 +363,63 @@ class PulseBridgeCoordinator(
         ws.send(ProtocolCodec.encodeChatPrefs(enabled))
     }
 
+    fun requestDaemonPrefs(): Boolean {
+        val ws = activeSocket ?: return false
+        if (!handshakeComplete) return false
+        return ws.send(ProtocolCodec.encodeDaemonPrefsGet())
+    }
+
+    fun updateDaemonQuietHours(
+        enabled: Boolean,
+        start: String,
+        end: String,
+        mode: String,
+    ): Boolean {
+        val ws = activeSocket
+        if (ws == null || !handshakeComplete) {
+            _state.update {
+                it.copy(
+                    quietHours = it.quietHours.copy(
+                        saving = false,
+                        lastError = "데몬과 연결되어 있지 않아 설정을 변경할 수 없습니다.",
+                    ),
+                )
+            }
+            return false
+        }
+        _state.update {
+            it.copy(
+                quietHours = it.quietHours.copy(
+                    enabled = enabled,
+                    start = start,
+                    end = end,
+                    mode = mode,
+                    saving = true,
+                    lastError = "",
+                ),
+            )
+        }
+        val sent = ws.send(
+            ProtocolCodec.encodeDaemonPrefsSet(
+                enabled = enabled,
+                start = start,
+                end = end,
+                mode = mode,
+            ),
+        )
+        if (!sent) {
+            _state.update {
+                it.copy(
+                    quietHours = it.quietHours.copy(
+                        saving = false,
+                        lastError = "데몬으로 방해 금지 설정을 전송하지 못했습니다.",
+                    ),
+                )
+            }
+        }
+        return sent
+    }
+
     fun pushContext(snapshot: DeviceContextSnapshot) {
         val ws = activeSocket ?: return
         if (!handshakeComplete) return
@@ -493,8 +551,21 @@ class PulseBridgeCoordinator(
                 handshakeComplete = true
                 reconnectAttempt = 0
                 val now = System.currentTimeMillis()
-                _state.update {
-                    it.copy(
+                _state.update { cur ->
+                    val nextQh = frame.quietHours?.let { qh ->
+                        DaemonQuietHoursState(
+                            synced = true,
+                            enabled = qh.enabled,
+                            start = qh.start,
+                            end = qh.end,
+                            mode = qh.mode,
+                            timezone = qh.timezone,
+                            activeNow = qh.activeNow,
+                            saving = false,
+                            lastError = "",
+                        )
+                    } ?: cur.quietHours.copy(saving = false)
+                    cur.copy(
                         status = ConnectionStatus.CONNECTED,
                         sessionId = frame.sessionId,
                         serverVersion = frame.serverVersion,
@@ -502,6 +573,7 @@ class PulseBridgeCoordinator(
                         lastConnectedAtMs = now,
                         lastChatSyncRequestedAtMs = now,
                         reconnectAttempt = 0,
+                        quietHours = nextQh,
                     )
                 }
                 startHeartbeat(webSocket, frame.heartbeatIntervalSec.coerceIn(10, 120))
@@ -517,6 +589,31 @@ class PulseBridgeCoordinator(
                     pushContext(ctxSnap)
                     flushQueue()
                     flushChatOutbox()
+                }
+            }
+
+            is IncomingServerFrame.DaemonPrefs -> {
+                _state.update { cur ->
+                    val qh = frame.quietHours
+                    val nextQh = if (qh != null) {
+                        DaemonQuietHoursState(
+                            synced = true,
+                            enabled = qh.enabled,
+                            start = qh.start,
+                            end = qh.end,
+                            mode = qh.mode,
+                            timezone = qh.timezone,
+                            activeNow = qh.activeNow,
+                            saving = false,
+                            lastError = if (frame.ok) "" else frame.error.ifBlank { "설정 반영 실패" },
+                        )
+                    } else {
+                        cur.quietHours.copy(
+                            saving = false,
+                            lastError = if (frame.ok) "" else frame.error.ifBlank { "설정 반영 실패" },
+                        )
+                    }
+                    cur.copy(quietHours = nextQh)
                 }
             }
 
@@ -577,7 +674,7 @@ class PulseBridgeCoordinator(
                     }
                     chatMessageDao.trimToMax(500)
 
-                    if (inserted != -1L && frame.role != "user" && !appInForeground.get()) {
+                    if (inserted != -1L && frame.role != "user" && !frame.silent && !appInForeground.get()) {
                         val notifTitle = when {
                             frame.title.isNotBlank() -> frame.title
                             frame.isProactive -> "agy-pulse 알림 (${frame.source})"
@@ -790,6 +887,7 @@ class PulseBridgeCoordinator(
                     status = ConnectionStatus.STOPPED,
                     sessionId = "",
                     typing = TypingIndicatorState(),
+                    quietHours = it.quietHours.copy(saving = false),
                 )
             }
             return
@@ -804,6 +902,7 @@ class PulseBridgeCoordinator(
                 lastError = reason,
                 reconnectAttempt = reconnectAttempt,
                 typing = TypingIndicatorState(),
+                quietHours = it.quietHours.copy(saving = false),
             )
         }
 

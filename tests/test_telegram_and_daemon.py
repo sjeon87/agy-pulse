@@ -57,6 +57,22 @@ def test_daemon_telegram_remote_commands(tmp_path: Path) -> None:
             r_tri_on = await daemon.handle_telegram_command("c1", "/triage", "on")
             assert r_tri_on and daemon.router.triage_enabled is True
 
+            r_quiet_show = await daemon.handle_telegram_command("c1", "/quiet", "")
+            assert r_quiet_show and "방해 금지 시간" in r_quiet_show
+
+            r_quiet_set = await daemon.handle_telegram_command("c1", "/quiet", "on 23:15-07:00 silent")
+            assert r_quiet_set and "23:15 ~ 07:00" in r_quiet_set and "무음 기록" in r_quiet_set
+            qh = daemon.router.quiet_hours_dict()
+            assert qh["enabled"] is True and qh["start"] == "23:15" and qh["end"] == "07:00" and qh["mode"] == "silent"
+
+            r_quiet_off = await daemon.handle_telegram_command("c1", "/quiet", "off digest")
+            assert r_quiet_off and "OFF" in r_quiet_off and "버퍼 보류" in r_quiet_off
+            assert daemon.router.quiet_hours_dict()["enabled"] is False
+            assert daemon.router.quiet_hours_dict()["mode"] == "digest"
+
+            r_quiet_bad = await daemon.handle_telegram_command("c1", "/quiet", "99:99-07:00")
+            assert r_quiet_bad and "오류" in r_quiet_bad
+
             r_unknown = await daemon.handle_telegram_command("c1", "/unknown_cmd", "")
             assert r_unknown is None
         finally:

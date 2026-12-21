@@ -40,6 +40,7 @@ HELP_TEXT = """🤖 agy-pulse 원격 제어 명령
 • /model [slug] — 메인 파이프 모델 조회 또는 즉시 변경
 • /backend [agy|claude|codex] — 메인 파이프 백엔드 조회 또는 즉시 전환
 • /triage [on|off] — 경량 트리아지 파이프 켜기/끄기
+• /quiet [on|off|HH:MM-HH:MM|digest|silent] — 방해 금지 시간 조회·변경
 • /schedule — 등록된 예약 작업 목록
 • /digest — 누적된 다이제스트 브리핑 즉시 실행
 • /android [status|notifs] — 연결된 안드로이드 기기·상태·활성 알림 조회
@@ -95,6 +96,8 @@ class PulseDaemon:
             on_chat_command=self.handle_android_chat_command,
             on_approval_decision=self.handle_approval_callback,
             get_pending_approvals=lambda: self.hook_server.pending_requests,
+            get_daemon_prefs=self._get_daemon_prefs,
+            on_daemon_prefs_update=self._handle_android_daemon_prefs_update,
         )
 
         self.router = EventRouter(
@@ -139,6 +142,34 @@ class PulseDaemon:
 
     def set_kill_switch(self, active: bool) -> None:
         self.store.set_kv("daemon:kill_switch", "1" if active else "0")
+
+    def _get_daemon_prefs(self) -> dict[str, Any]:
+        return {"quiet_hours": self.router.quiet_hours_dict()}
+
+    async def _handle_android_daemon_prefs_update(
+        self,
+        device_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        qh = payload.get("quiet_hours")
+        if not isinstance(qh, dict):
+            raise ValueError("quiet_hours 설정 객체가 필요합니다.")
+        updated = self.router.update_quiet_hours(
+            enabled=bool(qh["enabled"]) if "enabled" in qh and qh["enabled"] is not None else None,
+            start=str(qh["start"]) if "start" in qh and qh["start"] is not None else None,
+            end=str(qh["end"]) if "end" in qh and qh["end"] is not None else None,
+            mode=str(qh["mode"]) if "mode" in qh and qh["mode"] is not None else None,
+            actor=f"android:{device_id}",
+        )
+        log.info(
+            "Updated quiet hours from Android (%s): enabled=%s %s-%s mode=%s",
+            device_id,
+            updated["enabled"],
+            updated["start"],
+            updated["end"],
+            updated["mode"],
+        )
+        return {"quiet_hours": updated}
 
     def _get_active_turn(self, lane: str) -> ActiveTurnContext | None:
         if lane == "triage" and self.triage_pipe is not None:
@@ -342,6 +373,9 @@ class PulseDaemon:
             state = "ON" if self.router.triage_enabled else "OFF"
             return f"트리아지 상태: {state} (`/triage on` 또는 `/triage off`)"
 
+        if cmd == "/quiet":
+            return await self._handle_quiet_command(arg)
+
         if cmd == "/schedule":
             jobs = self.store.list_schedules(include_disabled=False)
             if not jobs:
@@ -497,6 +531,77 @@ class PulseDaemon:
         except Exception as exc:
             log.warning("Failed to send rollover completion message to Telegram: %s", exc)
 
+    async def _handle_quiet_command(self, arg: str) -> str:
+        def _mode_label(mode: str) -> str:
+            return "무음 기록 (silent)" if mode == "silent" else "버퍼 보류 (digest)"
+
+        tokens = arg.strip().split()
+        if not tokens:
+            qh = self.router.quiet_hours_dict()
+            active_txt = " · 현재 적용 중" if qh["active_now"] else ""
+            return (
+                f"🌙 방해 금지 시간: {'ON' if qh['enabled'] else 'OFF'}{active_txt}\n"
+                f"• 시간대: {qh['start']} ~ {qh['end']} ({qh['timezone']})\n"
+                f"• 동작 모드: {_mode_label(qh['mode'])}\n"
+                "변경 예: `/quiet on`, `/quiet off`, `/quiet 23:30-07:30`, `/quiet silent`, `/quiet digest`"
+            )
+
+        enabled: bool | None = None
+        start: str | None = None
+        end: str | None = None
+        mode: str | None = None
+        bare_times: list[str] = []
+
+        for tok in tokens:
+            low = tok.lower()
+            if low in ("on", "enable", "enabled", "켜기"):
+                enabled = True
+            elif low in ("off", "disable", "disabled", "끄기"):
+                enabled = False
+            elif low in ("digest", "buffer", "보류"):
+                mode = "digest"
+            elif low in ("silent", "mute", "무음"):
+                mode = "silent"
+            elif "-" in tok or "~" in tok:
+                sep = "-" if "-" in tok else "~"
+                parts = tok.split(sep, 1)
+                if len(parts) != 2 or not parts[0] or not parts[1]:
+                    return f"⚠️ 잘못된 시간 범위 형식입니다: `{tok}` (예: `23:30-07:30`)"
+                start, end = parts[0], parts[1]
+            elif ":" in tok:
+                bare_times.append(tok)
+            else:
+                return (
+                    f"⚠️ 알 수 없는 `/quiet` 인자입니다: `{tok}`\n"
+                    "사용법: `/quiet [on|off] [HH:MM-HH:MM] [digest|silent]`"
+                )
+
+        if bare_times:
+            if len(bare_times) != 2 or start is not None or end is not None:
+                return "⚠️ 시작·종료 시각을 모두 지정하세요 (예: `/quiet 23:30-07:30`)."
+            start, end = bare_times[0], bare_times[1]
+
+        try:
+            updated = self.router.update_quiet_hours(
+                enabled=enabled,
+                start=start,
+                end=end,
+                mode=mode,
+                actor="command",
+            )
+        except ValueError as exc:
+            return f"⚠️ 방해 금지 시간 설정 오류: {exc}"
+
+        if self.cfg.android.enabled:
+            await self.android_sensor.broadcast_daemon_prefs({"quiet_hours": updated})
+
+        active_txt = " (현재 적용 중)" if updated["active_now"] else ""
+        return (
+            f"🌙 방해 금지 시간 업데이트 완료: {'ON' if updated['enabled'] else 'OFF'}{active_txt}\n"
+            f"• 시간대: {updated['start']} ~ {updated['end']} ({updated['timezone']})\n"
+            f"• 동작 모드: {_mode_label(updated['mode'])}"
+        )
+
     def _handle_allowlist_command(self, arg: str) -> str:
         parts = arg.strip().split()
         sub = parts[0].lower() if parts else "list"
@@ -548,6 +653,12 @@ class PulseDaemon:
             lines.append(
                 f"• Triage 파이프: {'ON' if self.router.triage_enabled else 'OFF'} ({ts['backend']}/{ts['model']}, turns={ts['turns_in_session']})"
             )
+        qh = self.router.quiet_hours_dict()
+        qh_mode = "무음 기록" if qh["mode"] == "silent" else "버퍼 보류"
+        qh_active = ", 현재 적용 중" if qh["active_now"] else ""
+        lines.append(
+            f"• 방해 금지: {'ON' if qh['enabled'] else 'OFF'} ({qh['start']}~{qh['end']}, {qh_mode}{qh_active})"
+        )
         lines.append(
             f"• 대기 큐: {self._queue.qsize()} | 승인 대기: {pending} | 항상 허용 규칙: {allow_count} | 다이제스트 버퍼: {digests} | 활성 예약: {scheds}"
         )

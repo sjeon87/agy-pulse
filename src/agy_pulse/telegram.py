@@ -156,6 +156,7 @@ class TelegramClient:
         chat_id: str | None = None,
         reply_to_message_id: int | None = None,
         reply_markup: dict[str, Any] | None = None,
+        disable_notification: bool = False,
     ) -> int | None:
         target = chat_id or self.cfg.chat_id
         if not target or not self.is_configured:
@@ -169,6 +170,8 @@ class TelegramClient:
                 "text": chunk,
                 "disable_web_page_preview": True,
             }
+            if disable_notification:
+                payload["disable_notification"] = True
             if reply_to_message_id and idx == 0:
                 payload["reply_to_message_id"] = reply_to_message_id
             if reply_markup and idx == len(chunks) - 1:

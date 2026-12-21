@@ -660,3 +660,175 @@ def test_router_delivers_proactive_to_android_when_telegram_fails(tmp_path: Path
             store.close()
 
     asyncio.run(_run())
+
+
+def test_quiet_hours_digest_vs_silent_mode_and_kv_persistence(tmp_path: Path, monkeypatch) -> None:
+    class RecordingTelegram(TelegramClient):
+        def __init__(self, cfg, store, attachments_dir) -> None:
+            super().__init__(cfg, store=store, attachments_dir=attachments_dir)
+            self.sent: list[dict] = []
+
+        @property
+        def is_configured(self) -> bool:
+            return True
+
+        async def send_message(
+            self,
+            text: str,
+            *,
+            chat_id: str | None = None,
+            reply_to_message_id: int | None = None,
+            reply_markup=None,
+            disable_notification: bool = False,
+        ) -> int | None:
+            self.sent.append({"chat_id": chat_id, "text": text, "disable_notification": disable_notification})
+            return len(self.sent)
+
+        async def send_chat_action(self, action: str = "typing", *, chat_id: str | None = None) -> None:
+            return None
+
+    class FakeAndroidSensor:
+        def __init__(self) -> None:
+            self.published: list[dict] = []
+
+        async def publish_chat_message(self, **kwargs):
+            self.published.append(kwargs)
+            return kwargs
+
+        async def send_typing(self, active: bool, label: str = "", *, device_id: str | None = None) -> None:
+            return None
+
+    async def _run() -> None:
+        monkeypatch.setattr("agy_pulse.router.is_quiet_hours", lambda cfg, now=None: bool(cfg.router.quiet_hours_enabled))
+
+        fake_bin = _make_fake_agy(tmp_path)
+        cfg = PulseConfig(home_dir=tmp_path / "pulse")
+        cfg.agy.binary = str(fake_bin)
+        cfg.telegram.chat_id = "chat1"
+        cfg.android.enabled = True
+        cfg.android.push_proactive_to_android = True
+        cfg.router.quiet_hours_enabled = True
+        cfg.router.quiet_hours_start = "23:30"
+        cfg.router.quiet_hours_end = "07:30"
+        cfg.router.quiet_hours_mode = "digest"
+
+        main_ws, triage_ws, settings_path = ensure_workspaces(cfg)
+        store = PulseStore(cfg.db_path)
+        tg = RecordingTelegram(cfg.telegram, store=store, attachments_dir=main_ws / "inbox" / "attachments")
+        android = FakeAndroidSensor()
+
+        main_pipe = AgyPipeWorker(
+            lane="main",
+            model=cfg.agy.main_model,
+            workspace_dir=main_ws,
+            settings_path=settings_path,
+            socket_path=cfg.socket_path,
+            home_dir=cfg.home_dir,
+            pipe_cfg=cfg.agy,
+        )
+        triage_pipe = AgyPipeWorker(
+            lane="triage",
+            model=cfg.agy.triage_model,
+            workspace_dir=triage_ws,
+            settings_path=settings_path,
+            socket_path=cfg.socket_path,
+            home_dir=cfg.home_dir,
+            pipe_cfg=cfg.agy,
+        )
+        router = EventRouter(
+            cfg=cfg,
+            store=store,
+            telegram=tg,
+            main_pipe=main_pipe,
+            triage_pipe=triage_pipe,
+            android_sensor=android,  # type: ignore[arg-type]
+        )
+
+        await main_pipe.start()
+        await triage_pipe.start()
+        try:
+            # 1. Digest mode buffers schedule.notify, triage notify, and escalated main replies
+            assert (
+                await router.handle_event(
+                    Event(source="schedule", kind="schedule.notify", title="약 먹기", body="비타민", trust=TrustLevel.TRUSTED, bypass_triage=True)
+                )
+                is None
+            )
+            assert (
+                await router.handle_event(
+                    Event(source="email", kind="email.received", title="결제", body="RECEIPT 9900원", trust=TrustLevel.UNTRUSTED)
+                )
+                is None
+            )
+            assert (
+                await router.handle_event(
+                    Event(source="email", kind="email.received", title="장애", body="500 spike", trust=TrustLevel.UNTRUSTED)
+                )
+                is None
+            )
+            assert store.count_unflushed_digest() == 3
+            assert len(tg.sent) == 0
+            assert len(android.published) == 0
+
+            # 2. Switch to silent mode -> persists in KV and delivers silently without buffering
+            updated = router.update_quiet_hours(enabled=True, start="22:00", end="06:45", mode="silent", actor="test")
+            assert updated["mode"] == "silent"
+            assert updated["start"] == "22:00"
+            assert updated["end"] == "06:45"
+
+            out_sched = await router.handle_event(
+                Event(source="schedule", kind="schedule.notify", title="알람", body="테스트", trust=TrustLevel.TRUSTED, bypass_triage=True)
+            )
+            out_triage = await router.handle_event(
+                Event(source="email", kind="email.received", title="영수증", body="RECEIPT 12000원", trust=TrustLevel.UNTRUSTED)
+            )
+            out_main = await router.handle_event(
+                Event(source="email", kind="email.received", title="3GPP 삭제", body="3GPP deleted", trust=TrustLevel.UNTRUSTED)
+            )
+            assert out_sched and out_triage and out_main
+            assert store.count_unflushed_digest() == 3  # no new digest items buffered
+            assert len(tg.sent) == 3
+            assert all(item["disable_notification"] is True for item in tg.sent)
+            assert len(android.published) == 3
+            assert all(item["silent"] is True for item in android.published)
+
+            # 3. Direct Android chat reply is never silenced even during quiet hours
+            out_chat = await router.handle_event(
+                Event(
+                    source="android_chat",
+                    kind="android_chat.message",
+                    title="채팅",
+                    body="지금 몇 시야?",
+                    trust=TrustLevel.TRUSTED,
+                    priority=Priority.HIGH,
+                    reply_device_id="dev-1",
+                    bypass_triage=True,
+                )
+            )
+            assert out_chat
+            assert android.published[-1].get("silent", False) is False
+
+            # 4. Reloading EventRouter from a fresh PulseConfig restores persisted quiet hours from KV
+            cfg_reloaded = PulseConfig(home_dir=tmp_path / "pulse")
+            cfg_reloaded.router.quiet_hours_enabled = False
+            cfg_reloaded.router.quiet_hours_start = "23:00"
+            cfg_reloaded.router.quiet_hours_end = "07:30"
+            cfg_reloaded.router.quiet_hours_mode = "digest"
+            router2 = EventRouter(
+                cfg=cfg_reloaded,
+                store=store,
+                telegram=tg,
+                main_pipe=main_pipe,
+                triage_pipe=triage_pipe,
+            )
+            qh2 = router2.quiet_hours_dict()
+            assert qh2["enabled"] is True
+            assert qh2["start"] == "22:00"
+            assert qh2["end"] == "06:45"
+            assert qh2["mode"] == "silent"
+        finally:
+            await main_pipe.stop()
+            await triage_pipe.stop()
+            store.close()
+
+    asyncio.run(_run())

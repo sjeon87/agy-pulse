@@ -1061,3 +1061,156 @@ def test_cli_android_call_screen_capture_saves_file_and_strips_base64(tmp_path: 
     assert Path(out2["saved_path"]) == explicit.resolve()
     assert explicit.read_bytes() == fake_jpg
     assert out2["image_base64"] == b64_payload
+
+
+def test_android_daemon_prefs_sync_broadcast_and_silent_chat_replay(tmp_path: Path, monkeypatch) -> None:
+    import sqlite3
+
+    monkeypatch.setenv("TEST_ANDROID_TOKEN", "prefs-secret-token")
+
+    # Verify PulseStore safely migrates legacy android_chat_messages without `silent` column
+    legacy_db = tmp_path / "legacy.db"
+    conn = sqlite3.connect(str(legacy_db))
+    conn.execute(
+        """
+        CREATE TABLE android_chat_messages (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            message_id TEXT NOT NULL UNIQUE,
+            client_msg_id TEXT,
+            device_id TEXT,
+            role TEXT NOT NULL,
+            source TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            title TEXT NOT NULL DEFAULT '',
+            text TEXT NOT NULL,
+            reply_to_client_msg_id TEXT,
+            is_proactive INTEGER NOT NULL DEFAULT 0,
+            created_at_ms INTEGER NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO android_chat_messages(message_id, role, source, kind, title, text, is_proactive, created_at_ms)
+        VALUES('legacy_1', 'proactive', 'email', 'email.received', 'old', 'legacy msg', 1, 1000)
+        """
+    )
+    conn.commit()
+    conn.close()
+    migrated_store = PulseStore(legacy_db)
+    try:
+        rows = migrated_store.list_chat_messages_after(0)
+        assert len(rows) == 1
+        assert rows[0].silent is False
+    finally:
+        migrated_store.close()
+
+    async def _run() -> None:
+        cfg = PulseConfig(home_dir=tmp_path / "pulse")
+        cfg.telegram.enabled = False
+        cfg.android.enabled = True
+        cfg.android.host = "127.0.0.1"
+        cfg.android.port = 0
+        cfg.android.token_env = "TEST_ANDROID_TOKEN"
+        cfg.android.require_auth = True
+        cfg.router.quiet_hours_enabled = True
+        cfg.router.quiet_hours_start = "23:30"
+        cfg.router.quiet_hours_end = "07:30"
+        cfg.router.quiet_hours_mode = "digest"
+
+        daemon = PulseDaemon(cfg)
+        await daemon.android_sensor.start(daemon.emit)
+        try:
+            ws1 = await connect_websocket(
+                "127.0.0.1",
+                daemon.android_sensor.bound_port,
+                "/ws",
+                headers={"Authorization": "Bearer prefs-secret-token"},
+            )
+            ws2 = await connect_websocket(
+                "127.0.0.1",
+                daemon.android_sensor.bound_port,
+                "/ws",
+                headers={"Authorization": "Bearer prefs-secret-token"},
+            )
+            try:
+                # 1. hello_ack carries initial daemon_prefs.quiet_hours
+                await ws1.send_json(_hello_payload("dev-1", "Phone One"))
+                ack1 = await ws1.recv_json(timeout=5.0)
+                assert ack1["type"] == "hello_ack"
+                assert ack1["daemon_prefs"]["quiet_hours"]["enabled"] is True
+                assert ack1["daemon_prefs"]["quiet_hours"]["start"] == "23:30"
+                assert ack1["daemon_prefs"]["quiet_hours"]["end"] == "07:30"
+                assert ack1["daemon_prefs"]["quiet_hours"]["mode"] == "digest"
+
+                await ws2.send_json(_hello_payload("dev-2", "Phone Two"))
+                ack2 = await ws2.recv_json(timeout=5.0)
+                assert ack2["type"] == "hello_ack"
+
+                # 2. daemon_prefs_set from ws1 updates router, persists to KV, and broadcasts to ws1 + ws2
+                await ws1.send_json(
+                    {
+                        "v": 1,
+                        "type": "daemon_prefs_set",
+                        "quiet_hours": {
+                            "enabled": True,
+                            "start": "22:15",
+                            "end": "06:30",
+                            "mode": "silent",
+                        },
+                    }
+                )
+                upd1 = await ws1.recv_json(timeout=5.0)
+                upd2 = await ws2.recv_json(timeout=5.0)
+                for upd in (upd1, upd2):
+                    assert upd["type"] == "daemon_prefs"
+                    assert upd["ok"] is True
+                    assert upd["quiet_hours"]["start"] == "22:15"
+                    assert upd["quiet_hours"]["end"] == "06:30"
+                    assert upd["quiet_hours"]["mode"] == "silent"
+
+                assert daemon.router.quiet_hours_dict()["mode"] == "silent"
+
+                # 3. Invalid time rejected with ok=False and preserves valid state
+                await ws1.send_json(
+                    {
+                        "v": 1,
+                        "type": "daemon_prefs_set",
+                        "quiet_hours": {"start": "25:99", "end": "07:00", "mode": "silent"},
+                    }
+                )
+                err_frame = await ws1.recv_json(timeout=5.0)
+                assert err_frame["type"] == "daemon_prefs"
+                assert err_frame["ok"] is False
+                assert err_frame["error"]
+                assert err_frame["quiet_hours"]["start"] == "22:15"
+
+                # 4. Silent proactive chat message sends silent=True live AND on chat_sync replay
+                rec = await daemon.android_sensor.publish_chat_message(
+                    role="proactive",
+                    source="email",
+                    kind="email.received",
+                    title="3GPP",
+                    text="삭제됨",
+                    is_proactive=True,
+                    silent=True,
+                )
+                assert rec.silent is True
+                live_msg = await ws1.recv_json(timeout=5.0)
+                assert live_msg["type"] == "chat_message"
+                assert live_msg["silent"] is True
+                _ = await ws2.recv_json(timeout=5.0)
+
+                await ws1.send_json({"v": 1, "type": "chat_sync", "after_seq": 0, "include_proactive": True})
+                replayed = await ws1.recv_json(timeout=5.0)
+                assert replayed["type"] == "chat_message"
+                assert replayed["seq"] == rec.seq
+                assert replayed["silent"] is True
+            finally:
+                await ws1.close()
+                await ws2.close()
+        finally:
+            await daemon.android_sensor.stop()
+            daemon.store.close()
+
+    asyncio.run(_run())

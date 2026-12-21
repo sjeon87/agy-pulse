@@ -12,7 +12,11 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from agy_pulse.agy_pipe import AgyPipeError, BasePipeWorker
-from agy_pulse.config import PulseConfig
+from agy_pulse.config import (
+    PulseConfig,
+    normalize_quiet_hours_mode,
+    normalize_quiet_hours_time,
+)
 from agy_pulse.security import redact_secrets
 from agy_pulse.sensors.android import AndroidSensor
 from agy_pulse.store import DigestItem, PulseStore
@@ -31,6 +35,7 @@ log = logging.getLogger(__name__)
 
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
 _SILENT_MARKERS = {"[silent]", "silent", "no_reply", "[no_reply]"}
+QUIET_HOURS_KV_KEY = "router:quiet_hours"
 
 
 def is_silent_response(text: str) -> bool:
@@ -44,11 +49,14 @@ def is_quiet_hours(cfg: PulseConfig, now: datetime | None = None) -> bool:
     r = cfg.router
     if not r.quiet_hours_enabled or not r.quiet_hours_start or not r.quiet_hours_end:
         return False
-    tz = ZoneInfo(r.timezone)
-    local_now = (now or datetime.now(tz)).astimezone(tz)
-    cur_min = local_now.hour * 60 + local_now.minute
-    sh, sm = (int(x) for x in r.quiet_hours_start.split(":", 1))
-    eh, em = (int(x) for x in r.quiet_hours_end.split(":", 1))
+    try:
+        tz = ZoneInfo(r.timezone)
+        local_now = (now or datetime.now(tz)).astimezone(tz)
+        cur_min = local_now.hour * 60 + local_now.minute
+        sh, sm = (int(x) for x in r.quiet_hours_start.split(":", 1))
+        eh, em = (int(x) for x in r.quiet_hours_end.split(":", 1))
+    except Exception:
+        return False
     start_min = sh * 60 + sm
     end_min = eh * 60 + em
     if start_min <= end_min:
@@ -200,6 +208,81 @@ class EventRouter:
         self.triage_enabled = cfg.agy.triage_enabled and triage_pipe is not None
         self._dedupe_cache: dict[str, float] = {}
         self._last_triage_memory_hash: str | None = None
+        self._load_quiet_hours_override()
+
+    @property
+    def quiet_hours_mode(self) -> str:
+        try:
+            return normalize_quiet_hours_mode(self.cfg.router.quiet_hours_mode)
+        except ValueError:
+            return "digest"
+
+    def _load_quiet_hours_override(self) -> None:
+        raw = self.store.get_kv(QUIET_HOURS_KV_KEY)
+        if not raw:
+            return
+        try:
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                return
+            r = self.cfg.router
+            if "enabled" in data:
+                r.quiet_hours_enabled = bool(data["enabled"])
+            if "start" in data and str(data["start"]).strip():
+                r.quiet_hours_start = normalize_quiet_hours_time(str(data["start"]))
+            if "end" in data and str(data["end"]).strip():
+                r.quiet_hours_end = normalize_quiet_hours_time(str(data["end"]))
+            if "mode" in data and str(data["mode"]).strip():
+                r.quiet_hours_mode = normalize_quiet_hours_mode(str(data["mode"]))
+        except Exception as exc:
+            log.warning("Ignoring invalid persisted quiet hours override: %s", exc)
+
+    def quiet_hours_dict(self, now: datetime | None = None) -> dict[str, Any]:
+        r = self.cfg.router
+        return {
+            "enabled": bool(r.quiet_hours_enabled),
+            "start": r.quiet_hours_start,
+            "end": r.quiet_hours_end,
+            "mode": self.quiet_hours_mode,
+            "timezone": r.timezone,
+            "active_now": is_quiet_hours(self.cfg, now),
+        }
+
+    def update_quiet_hours(
+        self,
+        *,
+        enabled: bool | None = None,
+        start: str | None = None,
+        end: str | None = None,
+        mode: str | None = None,
+        actor: str = "system",
+    ) -> dict[str, Any]:
+        r = self.cfg.router
+        next_enabled = r.quiet_hours_enabled if enabled is None else bool(enabled)
+        next_start = r.quiet_hours_start if start is None else normalize_quiet_hours_time(start)
+        next_end = r.quiet_hours_end if end is None else normalize_quiet_hours_time(end)
+        next_mode = self.quiet_hours_mode if mode is None else normalize_quiet_hours_mode(mode)
+
+        r.quiet_hours_enabled = next_enabled
+        r.quiet_hours_start = next_start
+        r.quiet_hours_end = next_end
+        r.quiet_hours_mode = next_mode
+
+        persisted = {
+            "enabled": next_enabled,
+            "start": next_start,
+            "end": next_end,
+            "mode": next_mode,
+        }
+        self.store.set_kv(QUIET_HOURS_KV_KEY, json.dumps(persisted, ensure_ascii=False))
+        state = self.quiet_hours_dict()
+        self.store.audit(
+            "router.quiet_hours",
+            actor,
+            f"enabled={next_enabled} {next_start}-{next_end} mode={next_mode}",
+            state,
+        )
+        return state
 
     async def _send_telegram_safe(
         self,
@@ -208,31 +291,45 @@ class EventRouter:
         chat_id: str | None = None,
         reply_to_message_id: int | None = None,
         source: str = "router",
+        disable_notification: bool = False,
     ) -> bool:
         try:
-            msg_id = await self.telegram.send_message(
-                text,
-                chat_id=chat_id,
-                reply_to_message_id=reply_to_message_id,
-            )
+            kwargs: dict[str, Any] = {
+                "chat_id": chat_id,
+                "reply_to_message_id": reply_to_message_id,
+            }
+            if disable_notification:
+                kwargs["disable_notification"] = True
+            msg_id = await self.telegram.send_message(text, **kwargs)
             return msg_id is not None
         except Exception as exc:
             log.warning("Failed to send Telegram message (%s): %s", source, exc)
             self.store.audit("telegram.send_error", source, str(exc)[:300])
             return False
 
-    async def _push_proactive_android(self, *, source: str, kind: str, title: str, text: str) -> bool:
+    async def _push_proactive_android(
+        self,
+        *,
+        source: str,
+        kind: str,
+        title: str,
+        text: str,
+        silent: bool = False,
+    ) -> bool:
         if self.android_sensor is None or not self.cfg.android.enabled or not self.cfg.android.push_proactive_to_android:
             return False
         try:
-            await self.android_sensor.publish_chat_message(
-                role="proactive",
-                source=source,
-                kind=kind,
-                title=title,
-                text=text,
-                is_proactive=True,
-            )
+            kwargs: dict[str, Any] = {
+                "role": "proactive",
+                "source": source,
+                "kind": kind,
+                "title": title,
+                "text": text,
+                "is_proactive": True,
+            }
+            if silent:
+                kwargs["silent"] = True
+            await self.android_sensor.publish_chat_message(**kwargs)
             return True
         except Exception as exc:
             log.warning("Failed to push proactive alert to Android: %s", exc)
@@ -263,11 +360,24 @@ class EventRouter:
         # 1. Direct schedule notification (zero LLM/agy tokens)
         if ev.source == "schedule" and ev.kind == "schedule.notify":
             msg = f"⏰ {ev.title}\n{ev.body}".strip()
-            if is_quiet_hours(self.cfg) and ev.priority < Priority.CRITICAL:
+            quiet_active = is_quiet_hours(self.cfg) and ev.priority < Priority.CRITICAL
+            if quiet_active and self.quiet_hours_mode == "digest":
                 self.store.add_digest_item(ev.source, ev.kind, ev.title, ev.body, urgency="normal")
                 return None
-            await self._send_telegram_safe(msg, chat_id=ev.reply_chat_id, source=ev.source)
-            await self._push_proactive_android(source=ev.source, kind=ev.kind, title=ev.title, text=msg)
+            silent = quiet_active and self.quiet_hours_mode == "silent"
+            await self._send_telegram_safe(
+                msg,
+                chat_id=ev.reply_chat_id,
+                source=ev.source,
+                disable_notification=silent,
+            )
+            await self._push_proactive_android(
+                source=ev.source,
+                kind=ev.kind,
+                title=ev.title,
+                text=msg,
+                silent=silent,
+            )
             return msg
 
         # 2. Scheduled or user-triggered digest briefing
@@ -296,14 +406,27 @@ class EventRouter:
                 self.store.add_digest_item(ev.source, ev.kind, ev.title, triage_res.summary, urgency=triage_res.urgency)
                 return None
             if triage_res.action == TriageAction.NOTIFY:
-                if is_quiet_hours(self.cfg) and triage_res.urgency != "critical":
+                quiet_active = is_quiet_hours(self.cfg) and triage_res.urgency != "critical"
+                if quiet_active and self.quiet_hours_mode == "digest":
                     self.store.add_digest_item(ev.source, ev.kind, ev.title, triage_res.summary, urgency=triage_res.urgency)
                     return None
+                silent = quiet_active and self.quiet_hours_mode == "silent"
                 icon = "🚨" if triage_res.urgency in ("high", "critical") else "🔔"
                 warn = "\n⚠️ 의심스러운 프롬프트 인젝션 문구가 감지되었습니다." if triage_res.injection_suspected else ""
                 text = f"{icon} [{ev.source}] {triage_res.summary}{warn}"
-                await self._send_telegram_safe(text, chat_id=ev.reply_chat_id, source=ev.source)
-                await self._push_proactive_android(source=ev.source, kind=ev.kind, title=ev.title, text=text)
+                await self._send_telegram_safe(
+                    text,
+                    chat_id=ev.reply_chat_id,
+                    source=ev.source,
+                    disable_notification=silent,
+                )
+                await self._push_proactive_android(
+                    source=ev.source,
+                    kind=ev.kind,
+                    title=ev.title,
+                    text=text,
+                    silent=silent,
+                )
                 return text
 
         # 4. Run on Main Persistent Pipe
@@ -461,8 +584,26 @@ class EventRouter:
                     await self._send_telegram_safe(f"📱 [Android 채팅 응답]\n{safe_resp}", source="android_chat")
                 sent = safe_resp
             elif ev.source != "telegram" and is_quiet_hours(self.cfg) and ev.priority < Priority.CRITICAL:
-                # Quiet hours only suppress proactive non-critical alerts, never direct replies
-                self.store.add_digest_item(ev.source, ev.kind, ev.title, safe_resp[:500], urgency="normal")
+                if self.quiet_hours_mode == "digest":
+                    # Quiet hours digest mode suppresses proactive non-critical alerts into buffer
+                    self.store.add_digest_item(ev.source, ev.kind, ev.title, safe_resp[:500], urgency="normal")
+                else:
+                    # Quiet hours silent mode records immediately without alert sound/heads-up push
+                    await self._send_telegram_safe(
+                        safe_resp,
+                        chat_id=ev.reply_chat_id,
+                        reply_to_message_id=ev.reply_to_message_id,
+                        source=ev.source,
+                        disable_notification=True,
+                    )
+                    await self._push_proactive_android(
+                        source=ev.source,
+                        kind=ev.kind,
+                        title=ev.title,
+                        text=safe_resp,
+                        silent=True,
+                    )
+                    sent = safe_resp
             else:
                 await self._send_telegram_safe(
                     safe_resp,

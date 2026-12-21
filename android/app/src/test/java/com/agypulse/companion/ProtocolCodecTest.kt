@@ -6,6 +6,7 @@ import com.agypulse.companion.protocol.DeviceContextSnapshot
 import com.agypulse.companion.protocol.IncomingServerFrame
 import com.agypulse.companion.protocol.ProtocolCodec
 import com.agypulse.companion.protocol.PulseJson
+import com.agypulse.companion.protocol.QuietHoursModes
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.int
@@ -165,5 +166,55 @@ class ProtocolCodecTest {
         ) as IncomingServerFrame.ApprovalResolvedFrame
         assertTrue(apprRes.approved)
         assertEquals("telegram", apprRes.reason)
+    }
+
+    @Test
+    fun encodesAndDecodesDaemonQuietHoursAndSilentChatMessage() {
+        val getRaw = ProtocolCodec.encodeDaemonPrefsGet()
+        val getObj = PulseJson.parseToJsonElement(getRaw).jsonObject
+        assertEquals("daemon_prefs_get", getObj["type"]!!.jsonPrimitive.content)
+
+        val setRaw = ProtocolCodec.encodeDaemonPrefsSet(
+            enabled = true,
+            start = "23:30",
+            end = "07:00",
+            mode = QuietHoursModes.SILENT,
+        )
+        val setObj = PulseJson.parseToJsonElement(setRaw).jsonObject
+        assertEquals("daemon_prefs_set", setObj["type"]!!.jsonPrimitive.content)
+        val qhObj = setObj["quiet_hours"]!!.jsonObject
+        assertTrue(qhObj["enabled"]!!.jsonPrimitive.boolean)
+        assertEquals("23:30", qhObj["start"]!!.jsonPrimitive.content)
+        assertEquals("07:00", qhObj["end"]!!.jsonPrimitive.content)
+        assertEquals("silent", qhObj["mode"]!!.jsonPrimitive.content)
+
+        val helloAck = ProtocolCodec.decodeServerFrame(
+            """{"v":1,"type":"hello_ack","session_id":"asess_2","server_version":"0.1.0","heartbeat_interval_sec":30,"daemon_prefs":{"quiet_hours":{"enabled":true,"start":"23:30","end":"07:30","mode":"silent","timezone":"Asia/Seoul","active_now":true}}}""",
+        ) as IncomingServerFrame.HelloAck
+        val ackQh = helloAck.quietHours!!
+        assertTrue(ackQh.enabled)
+        assertEquals("23:30", ackQh.start)
+        assertEquals("07:30", ackQh.end)
+        assertEquals(QuietHoursModes.SILENT, ackQh.mode)
+        assertEquals("Asia/Seoul", ackQh.timezone)
+        assertTrue(ackQh.activeNow)
+
+        val prefsErr = ProtocolCodec.decodeServerFrame(
+            """{"v":1,"type":"daemon_prefs","quiet_hours":{"enabled":false,"start":"23:00","end":"07:30","mode":"digest","timezone":"Asia/Seoul","active_now":false},"ok":false,"error":"Invalid HH:MM time"}""",
+        ) as IncomingServerFrame.DaemonPrefs
+        assertFalse(prefsErr.ok)
+        assertEquals("Invalid HH:MM time", prefsErr.error)
+        assertEquals(QuietHoursModes.DIGEST, prefsErr.quietHours!!.mode)
+
+        val silentMsg = ProtocolCodec.decodeServerFrame(
+            """{"v":1,"type":"chat_message","seq":20,"message_id":"smsg_20","role":"proactive","source":"email","kind":"email.received","title":"3GPP","text":"삭제 완료","is_proactive":true,"silent":true,"timestamp_ms":1797663010000}""",
+        ) as IncomingServerFrame.ChatMessage
+        assertTrue(silentMsg.isProactive)
+        assertTrue(silentMsg.silent)
+
+        val loudMsg = ProtocolCodec.decodeServerFrame(
+            """{"v":1,"type":"chat_message","seq":21,"message_id":"smsg_21","role":"proactive","source":"email","kind":"email.received","title":"Alert","text":"알림","is_proactive":true,"timestamp_ms":1797663011000}""",
+        ) as IncomingServerFrame.ChatMessage
+        assertFalse(loudMsg.silent)
     }
 }

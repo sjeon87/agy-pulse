@@ -216,6 +216,7 @@ private fun AgyPulseCompanionRoot(
 
                 MainTab.SETTINGS -> SettingsScreen(
                     settings = settings,
+                    bridgeState = bridgeState,
                     healthTestStatus = healthTestStatus,
                     onSaveConnection = { url, token, name ->
                         vm.updateSettings(
@@ -233,6 +234,8 @@ private fun AgyPulseCompanionRoot(
                     onToggleGlobalAction = vm::setGlobalActionAllowed,
                     onOpenAppPermissions = { selectedTab = MainTab.APPS },
                     onToggleProactiveAlerts = vm::setReceiveProactiveAlerts,
+                    onUpdateQuietHours = vm::updateDaemonQuietHours,
+                    onRefreshDaemonPrefs = vm::refreshDaemonPrefs,
                     onUpdateSettings = { transform -> vm.updateSettings(transform) },
                 )
             }
