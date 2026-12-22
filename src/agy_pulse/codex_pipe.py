@@ -12,7 +12,7 @@ from typing import Any
 from agy_pulse import __version__
 from agy_pulse.agy_pipe import AgyPipeError, BasePipeWorker, StepCallback
 from agy_pulse.types import ActiveTurnContext, TurnResult, TurnUsage
-from agy_pulse.workspace import TRIAGE_AGENTS_MD, load_workspace_memory_text
+from agy_pulse.workspace import APPROVAL_REASON_PROMPT, TRIAGE_AGENTS_MD, load_workspace_memory_text
 
 log = logging.getLogger(__name__)
 
@@ -178,13 +178,16 @@ class CodexPipeWorker(BasePipeWorker):
             start_params["ephemeral"] = True
             start_params["developerInstructions"] = TRIAGE_AGENTS_MD
         else:
+            dev_parts: list[str] = []
             mem_text = load_workspace_memory_text(self.workspace_dir)
             if mem_text:
-                start_params["developerInstructions"] = (
+                dev_parts.append(
                     "# Agy Pulse Auto-Loaded Memory\n"
                     "아래는 워크스페이스 memory/MEMORY.md 및 memory/ACTIVE.md의 최신 내용입니다.\n\n"
                     + mem_text
                 )
+            dev_parts.append(f"# Tool Approval Reason\n- {APPROVAL_REASON_PROMPT}")
+            start_params["developerInstructions"] = "\n\n".join(dev_parts)
 
         res = await self._rpc_call("thread/start", start_params, timeout=20.0)
         tid = str((res.get("thread") or {}).get("id") or "")
@@ -432,6 +435,11 @@ class CodexPipeWorker(BasePipeWorker):
                                 last_agent_text = txt
                                 if item.get("phase") == "final_answer":
                                     final_answer_text = txt
+                                    turn_context.latest_commentary = ""
+                                elif item.get("phase") == "commentary":
+                                    turn_context.latest_commentary = txt.strip()
+                        elif itype in ("commandExecution", "fileChange", "mcpToolCall"):
+                            turn_context.latest_commentary = ""
                         elif itype == "error":
                             err_txt = str(item.get("message") or "")
                             if err_txt:

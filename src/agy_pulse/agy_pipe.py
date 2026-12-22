@@ -366,6 +366,8 @@ class AgyPipeWorker(BasePipeWorker):
         tools_called: list[str] = []
         last_step_input = self.last_step_input_tokens
         last_step_error = ""
+        commentary_step_idx: Any = None
+        commentary_chunks: list[str] = []
 
         try:
             while True:
@@ -409,10 +411,25 @@ class AgyPipeWorker(BasePipeWorker):
                         self.conversation_id = conv_id
                         if self.on_conversation_id:
                             self.on_conversation_id(conv_id)
-                    if step.get("step_type") == "tool" and step.get("state") == "ACTIVE":
-                        tname = str(step.get("tool_name") or "")
-                        if tname:
-                            tools_called.append(tname)
+                    step_type = step.get("step_type")
+                    step_state = step.get("state")
+                    if step_type == "agent_response":
+                        sidx = step.get("step_index")
+                        if sidx != commentary_step_idx:
+                            commentary_step_idx = sidx
+                            commentary_chunks.clear()
+                        delta = str(step.get("text_delta") or "")
+                        if delta:
+                            commentary_chunks.append(delta)
+                            turn_context.latest_commentary = "".join(commentary_chunks).strip()
+                    elif step_type == "tool":
+                        if step_state == "ACTIVE":
+                            tname = str(step.get("tool_name") or "")
+                            if tname:
+                                tools_called.append(tname)
+                        elif step_state in ("DONE", "ERROR"):
+                            commentary_chunks.clear()
+                            turn_context.latest_commentary = ""
                     step_err = str(step.get("error") or "").strip()
                     if step.get("state") == "ERROR" or step_err:
                         last_step_error = step_err or str(step.get("tool_name") or "step error")

@@ -43,6 +43,8 @@ object ApprovalNotificationHelper {
     const val EXTRA_TOOL_NAME = "extra_tool_name"
     const val EXTRA_SUMMARY = "extra_summary"
     const val EXTRA_REASON = "extra_reason"
+    const val EXTRA_REQUEST_REASON = "extra_request_reason"
+    const val EXTRA_POLICY_REASON = "extra_policy_reason"
     const val EXTRA_TURN_SOURCE = "extra_turn_source"
     const val EXTRA_TURN_TRUST = "extra_turn_trust"
     const val EXTRA_CAN_ALWAYS_ALLOW = "extra_can_always_allow"
@@ -87,12 +89,15 @@ object ApprovalNotificationHelper {
         val trustLabel = if (isUntrusted) "⚠️ 외부/비신뢰" else "신뢰"
         val cleanSummary = frame.summary.trim().ifBlank { "(세부 내용 없음)" }
         val singleLineSummary = cleanSummary.replace(Regex("\\s+"), " ").take(160)
+        val cleanRequestReason = frame.requestReason.trim()
+        val singleLineRequestReason = cleanRequestReason.replace(Regex("\\s+"), " ").take(100)
+        val cleanPolicyReason = frame.effectivePolicyReason.trim()
 
         val title = "🔐 도구 실행 승인 ($tool)"
-        val collapsedText = if (!errorBanner.isNullOrBlank()) {
-            "⚠️ ${errorBanner.trim()}"
-        } else {
-            singleLineSummary
+        val collapsedText = when {
+            !errorBanner.isNullOrBlank() -> "⚠️ ${errorBanner.trim()}"
+            singleLineRequestReason.isNotBlank() -> "$singleLineRequestReason · $singleLineSummary".take(160)
+            else -> singleLineSummary
         }
         val subText = if (isUntrusted) "⚠️ 비신뢰 · $source" else source
 
@@ -101,10 +106,14 @@ object ApprovalNotificationHelper {
                 add("⚠️ ${errorBanner.trim()}")
                 add("")
             }
+            if (cleanRequestReason.isNotBlank()) {
+                add("요청 이유: ${cleanRequestReason.take(220)}")
+                add("")
+            }
             add(cleanSummary.take(800))
             add("")
-            if (frame.reason.isNotBlank()) {
-                add("사유: ${frame.reason.trim().take(200)}")
+            if (cleanPolicyReason.isNotBlank()) {
+                add("사유: ${cleanPolicyReason.take(200)}")
             }
             if (frame.canAlwaysAllow && frame.allowRuleLabel.isNotBlank()) {
                 val scopeLabel = if (frame.allowRuleScope.equals("any", ignoreCase = true)) {
@@ -287,6 +296,8 @@ object ApprovalNotificationHelper {
             reason = intent.getStringExtra(EXTRA_REASON).orEmpty(),
             turnSource = intent.getStringExtra(EXTRA_TURN_SOURCE).orEmpty(),
             turnTrust = intent.getStringExtra(EXTRA_TURN_TRUST).orEmpty().ifBlank { "untrusted" },
+            requestReason = intent.getStringExtra(EXTRA_REQUEST_REASON).orEmpty(),
+            policyReason = intent.getStringExtra(EXTRA_POLICY_REASON).orEmpty(),
             canAlwaysAllow = intent.getBooleanExtra(EXTRA_CAN_ALWAYS_ALLOW, false),
             allowRuleLabel = intent.getStringExtra(EXTRA_ALLOW_RULE_LABEL).orEmpty(),
             allowRuleScope = intent.getStringExtra(EXTRA_ALLOW_RULE_SCOPE).orEmpty(),
@@ -329,6 +340,8 @@ object ApprovalNotificationHelper {
             putExtra(EXTRA_TOOL_NAME, frame.toolName)
             putExtra(EXTRA_SUMMARY, frame.summary.take(1200))
             putExtra(EXTRA_REASON, frame.reason.take(300))
+            putExtra(EXTRA_REQUEST_REASON, frame.requestReason.take(260))
+            putExtra(EXTRA_POLICY_REASON, frame.policyReason.take(220))
             putExtra(EXTRA_TURN_SOURCE, frame.turnSource)
             putExtra(EXTRA_TURN_TRUST, frame.turnTrust)
             putExtra(EXTRA_CAN_ALWAYS_ALLOW, frame.canAlwaysAllow)

@@ -221,6 +221,8 @@ class TelegramClient:
         if not target or not self.is_configured:
             return
         trust_badge = "⚠️ 외부/비신뢰 이벤트" if req.turn_trust == TrustLevel.UNTRUSTED else "👤 신뢰 컨텍스트"
+        request_reason_line = f"• 요청 이유: {req.request_reason}\n" if req.request_reason else ""
+        policy_line = f"• 승인 사유: {req.reason}\n" if req.reason else ""
         rule_line = ""
         if req.can_always_allow:
             scope_txt = "비신뢰 포함" if req.allow_rule_trust_scope == "any" else "신뢰 턴"
@@ -228,8 +230,9 @@ class TelegramClient:
         text = (
             f"🔐 도구 실행 승인 요청 [{req.id}]\n"
             f"• 출처: {req.turn_source} ({trust_badge})\n"
-            f"• 사유: {req.reason}\n"
+            f"{request_reason_line}"
             f"• 내용: {req.summary}\n"
+            f"{policy_line}"
             f"{rule_line}\n"
             f"버튼을 누르거나 `/approve {req.id}` / `/reject {req.id}`로 응답하세요."
         )

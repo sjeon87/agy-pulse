@@ -166,11 +166,23 @@ sealed interface IncomingServerFrame {
         val reason: String,
         val turnSource: String,
         val turnTrust: String,
+        val requestReason: String = "",
+        val policyReason: String = "",
         val canAlwaysAllow: Boolean = false,
         val allowRuleLabel: String = "",
         val allowRuleScope: String = "",
         val timestampMs: Long,
-    ) : IncomingServerFrame
+    ) : IncomingServerFrame {
+        val effectivePolicyReason: String
+            get() {
+                val p = policyReason.trim()
+                if (p.isNotEmpty()) return p
+                val r = reason.trim()
+                val req = requestReason.trim()
+                if (req.isNotEmpty() && r == req) return ""
+                return r
+            }
+    }
 
     data class ApprovalResolvedFrame(
         val approvalId: String,
@@ -468,6 +480,8 @@ object ProtocolCodec {
                 reason = obj["reason"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                 turnSource = obj["turn_source"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                 turnTrust = obj["turn_trust"]?.jsonPrimitive?.contentOrNull ?: "untrusted",
+                requestReason = obj["request_reason"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                policyReason = obj["policy_reason"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                 canAlwaysAllow = obj["can_always_allow"]?.jsonPrimitive?.booleanOrNull ?: false,
                 allowRuleLabel = obj["allow_rule_label"]?.jsonPrimitive?.contentOrNull.orEmpty(),
                 allowRuleScope = obj["allow_rule_scope"]?.jsonPrimitive?.contentOrNull.orEmpty(),

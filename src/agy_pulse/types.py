@@ -112,6 +112,8 @@ class ActiveTurnContext:
     kind: str
     trust: TrustLevel
     summary: str
+    request_context: str = ""
+    latest_commentary: str = ""
     reply_chat_id: str | None = None
     reply_device_id: str | None = None
     started_at: datetime = field(default_factory=utc_now)
@@ -138,6 +140,7 @@ class ApprovalRequest:
     reason: str
     turn_source: str
     turn_trust: TrustLevel
+    request_reason: str = ""
     cwd: str = ""
     allow_rule_type: str = ""
     allow_rule_pattern: str = ""

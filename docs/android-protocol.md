@@ -39,7 +39,7 @@
 | Android → Daemon | `daemon_prefs_set` | 데몬의 방해 금지 시간(`quiet_hours`: `enabled`, `start`, `end`, `mode`) 실시간 변경 |
 | Daemon → Android | `daemon_prefs` | 데몬의 현재 방해 금지 시간 설정 응답·브로드캐스트 (`ok`, `error` 포함) |
 | Daemon → Android | `chat_typing` | 에이전트 생각 중/도구 승인 대기 인디케이터 |
-| Daemon → Android | `approval_request` | `PreToolUse` 도구 실행 인라인 승인 요청 카드 (`can_always_allow`, `allow_rule_label`, `allow_rule_scope` 포함) |
+| Daemon → Android | `approval_request` | `PreToolUse` 도구 실행 인라인 승인 요청 카드 (`request_reason`, `policy_reason`, `can_always_allow`, `allow_rule_label`, `allow_rule_scope` 포함) |
 | Android → Daemon | `approval_decision` | 사용자의 승인/항상 허용(`always: true`)/거절 선택 전송 (텔레그램과 실시간 양방향 동기화) |
 | Daemon → Android | `approval_resolved` | 승인/거절/타임아웃 확정 결과 브로드캐스트 |
 | 양방향 | `ping` / `pong` | 애플리케이션 레벨 연결 유지 (RFC 6455 Ping/Pong 프레임 병행) |

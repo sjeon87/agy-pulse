@@ -14,7 +14,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ChatMessageEntity::class,
         ChatOutboxEntity::class,
     ],
-    version = 3,
+    version = 4,
     exportSchema = false,
 )
 abstract class PulseDatabase : RoomDatabase() {
@@ -70,13 +70,19 @@ abstract class PulseDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4: Migration = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `chat_messages` ADD COLUMN `approval_request_reason` TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun build(context: Context): PulseDatabase =
             Room.databaseBuilder(
                 context.applicationContext,
                 PulseDatabase::class.java,
                 "agy_pulse_companion.db",
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .fallbackToDestructiveMigration(dropAllTables = true)
                 .build()
     }

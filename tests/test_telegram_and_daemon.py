@@ -121,14 +121,15 @@ def test_telegram_always_allow_card_callback_and_cli_allowlist(tmp_path: Path, m
         monkeypatch.setattr(daemon.telegram, "api_call", _fake_api)
 
         try:
-            # Card WITH can_always_allow includes 2nd keyboard row
+            # Card WITH can_always_allow includes 2nd keyboard row and request_reason line
             req_allowable = ApprovalRequest(
                 id="apr_tg1",
                 lane="main",
                 tool_name="run_command",
                 tool_args={"CommandLine": "git commit -m 'hi'"},
                 summary="run_command: git commit -m 'hi'",
-                reason="outside allowlist",
+                reason="읽기 전용 허용 목록 외 셸 명령",
+                request_reason="변경된 설정 파일 커밋",
                 turn_source="telegram",
                 turn_trust=TrustLevel.TRUSTED,
                 allow_rule_type="shell_prefix",
@@ -141,9 +142,10 @@ def test_telegram_always_allow_card_callback_and_cli_allowlist(tmp_path: Path, m
             kb1 = payload1["reply_markup"]["inline_keyboard"]
             assert len(kb1) == 2
             assert kb1[1][0]["callback_data"] == "apr:apr_tg1:always"
+            assert "• 요청 이유: 변경된 설정 파일 커밋" in payload1["text"]
             assert "항상 허용 시: 셸 명령 (git commit)" in payload1["text"]
 
-            # Card WITHOUT can_always_allow has only Approve / Reject row
+            # Card WITHOUT can_always_allow or request_reason has only Approve / Reject row and omits request_reason bullet
             req_unsafe = ApprovalRequest(
                 id="apr_tg2",
                 lane="main",
@@ -158,6 +160,7 @@ def test_telegram_always_allow_card_callback_and_cli_allowlist(tmp_path: Path, m
             _, payload2 = sent_payloads[-1]
             kb2 = payload2["reply_markup"]["inline_keyboard"]
             assert len(kb2) == 1
+            assert "• 요청 이유:" not in payload2["text"]
 
             # Callback `apr:<id>:always` passes always=True to callback handler
             captured: list[tuple[str, bool, str, bool]] = []

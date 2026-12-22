@@ -650,6 +650,9 @@ class AndroidSensor(Sensor):
         }
 
     def _approval_to_frame(self, req: ApprovalRequest) -> dict[str, Any]:
+        combined_reason = req.reason
+        if req.request_reason:
+            combined_reason = f"{req.request_reason} · {req.reason}" if req.reason else req.request_reason
         return {
             "v": PROTOCOL_VERSION,
             "type": "approval_request",
@@ -657,7 +660,9 @@ class AndroidSensor(Sensor):
             "lane": req.lane,
             "tool_name": req.tool_name,
             "summary": req.summary,
-            "reason": req.reason,
+            "reason": combined_reason,
+            "request_reason": req.request_reason,
+            "policy_reason": req.reason,
             "turn_source": req.turn_source,
             "turn_trust": req.turn_trust.value,
             "can_always_allow": req.can_always_allow,

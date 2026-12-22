@@ -153,13 +153,22 @@ class ProtocolCodecTest {
         assertEquals("생각 중…", typing.label)
 
         val apprReq = ProtocolCodec.decodeServerFrame(
-            """{"v":1,"type":"approval_request","approval_id":"apr_9","lane":"main","tool_name":"run_command","summary":"agy-pulse android call ui.tap","reason":"approval needed","turn_source":"android_chat","turn_trust":"trusted","can_always_allow":true,"allow_rule_label":"안드로이드 ui.tap","allow_rule_scope":"trusted","timestamp_ms":1797663006000}""",
+            """{"v":1,"type":"approval_request","approval_id":"apr_9","lane":"main","tool_name":"run_command","summary":"agy-pulse android call ui.tap","reason":"보내기 버튼 탭 · 읽기 전용 허용 목록 외 셸 명령","request_reason":"보내기 버튼 탭","policy_reason":"읽기 전용 허용 목록 외 셸 명령","turn_source":"android_chat","turn_trust":"trusted","can_always_allow":true,"allow_rule_label":"안드로이드 ui.tap","allow_rule_scope":"trusted","timestamp_ms":1797663006000}""",
         ) as IncomingServerFrame.ApprovalRequestFrame
         assertEquals("apr_9", apprReq.approvalId)
         assertEquals("run_command", apprReq.toolName)
+        assertEquals("보내기 버튼 탭", apprReq.requestReason)
+        assertEquals("읽기 전용 허용 목록 외 셸 명령", apprReq.policyReason)
+        assertEquals("읽기 전용 허용 목록 외 셸 명령", apprReq.effectivePolicyReason)
         assertTrue(apprReq.canAlwaysAllow)
         assertEquals("안드로이드 ui.tap", apprReq.allowRuleLabel)
         assertEquals("trusted", apprReq.allowRuleScope)
+
+        val legacyApprReq = ProtocolCodec.decodeServerFrame(
+            """{"v":1,"type":"approval_request","approval_id":"apr_old","lane":"main","tool_name":"run_command","summary":"agy usage","reason":"approval needed","turn_source":"telegram","turn_trust":"trusted","timestamp_ms":1797663006000}""",
+        ) as IncomingServerFrame.ApprovalRequestFrame
+        assertEquals("", legacyApprReq.requestReason)
+        assertEquals("approval needed", legacyApprReq.effectivePolicyReason)
 
         val apprRes = ProtocolCodec.decodeServerFrame(
             """{"v":1,"type":"approval_resolved","approval_id":"apr_9","approved":true,"reason":"telegram"}""",

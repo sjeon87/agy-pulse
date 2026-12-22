@@ -107,6 +107,17 @@ def parse_triage_result(raw_text: str, fallback_title: str = "") -> TriageResult
     )
 
 
+def _clean_turn_snippet(text: str, limit: int = 120) -> str:
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    redacted, _ = redact_secrets(raw)
+    collapsed = re.sub(r"\s+", " ", redacted).strip()
+    if len(collapsed) <= limit:
+        return collapsed
+    return collapsed[:limit].rstrip() + "…"
+
+
 def format_triage_prompt(ev: Event, tz_name: str, *, memory_text: str = "") -> str:
     now_local = datetime.now(ZoneInfo(tz_name)).strftime("%Y-%m-%d %H:%M %Z")
     mem_clean = memory_text.strip()
@@ -472,13 +483,23 @@ class EventRouter:
 
     async def _run_main(self, ev: Event, *, triage: TriageResult | None = None) -> str | None:
         prompt = format_main_prompt(ev, self.cfg.router.timezone, triage=triage)
+        if ev.source in ("telegram", "android_chat", "schedule"):
+            turn_summary = _clean_turn_snippet(ev.title, 100)
+            turn_request_ctx = _clean_turn_snippet(ev.body, 140)
+        elif triage is not None:
+            turn_summary = _clean_turn_snippet(triage.summary or ev.title, 100)
+            turn_request_ctx = _clean_turn_snippet(triage.brief or triage.reason or triage.summary, 140)
+        else:
+            turn_summary = _clean_turn_snippet(ev.title, 100)
+            turn_request_ctx = ""
         ctx = ActiveTurnContext(
             lane="main",
             turn_id=ev.id,
             source=ev.source,
             kind=ev.kind,
             trust=ev.trust,
-            summary=ev.title,
+            summary=turn_summary,
+            request_context=turn_request_ctx,
             reply_chat_id=ev.reply_chat_id,
             reply_device_id=ev.reply_device_id,
         )
@@ -668,6 +689,7 @@ class EventRouter:
             kind="schedule.digest",
             trust=TrustLevel.TRUSTED,
             summary="다이제스트 브리핑",
+            request_context=_clean_turn_snippet(custom_prompt, 120),
             reply_chat_id=reply_chat_id,
             reply_device_id=reply_device_id,
         )
@@ -705,6 +727,7 @@ class EventRouter:
                 kind="system.rollover",
                 trust=TrustLevel.TRUSTED,
                 summary="세션 롤오버 메모리 정리",
+                request_context="세션 전환 전 memory/ 정리",
             )
             flush_prompt = (
                 "[시스템 유지보수: 세션 롤오버]\n"

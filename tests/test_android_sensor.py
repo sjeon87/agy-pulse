@@ -774,12 +774,16 @@ def test_android_chat_attachments_sync_proactive_and_approval_roundtrip(tmp_path
                 kind="android_chat.message",
                 trust=TrustLevel.TRUSTED,
                 summary="reply",
+                request_context="토스 광고 알림 닫아줘",
             )
             eval_task = asyncio.create_task(
                 daemon.hook_server.evaluate_and_approve(
                     lane="main",
                     tool_name="run_command",
-                    tool_args={"CommandLine": 'agy-pulse android dismiss --key "k1"'},
+                    tool_args={
+                        "CommandLine": 'agy-pulse android dismiss --key "k1"',
+                        "toolSummary": "토스 광고 알림 닫기",
+                    },
                 )
             )
             # Receive approval_request + typing update
@@ -790,6 +794,9 @@ def test_android_chat_attachments_sync_proactive_and_approval_roundtrip(tmp_path
                     req_frame = f
                     break
             assert req_frame is not None
+            assert req_frame["request_reason"] == "토스 광고 알림 닫기"
+            assert req_frame["policy_reason"]
+            assert "토스 광고 알림 닫기" in req_frame["reason"]
             approval_id = req_frame["approval_id"]
 
             await ws.send_json({"v": 1, "type": "approval_decision", "approval_id": approval_id, "approved": True})

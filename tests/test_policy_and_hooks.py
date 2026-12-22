@@ -673,3 +673,263 @@ def test_policy_allow_write_dirs_and_hook_protection(tmp_path: Path, monkeypatch
         ).action
         == "ask"
     )
+
+
+def test_build_approval_request_reason_across_sources_and_backends() -> None:
+    from agy_pulse.policy import build_approval_request_reason
+
+    # 1. Proactive android event + agy run_command toolSummary + triage brief
+    android_turn = ActiveTurnContext(
+        lane="main",
+        turn_id="t_and",
+        source="android",
+        kind="android.notification.posted",
+        trust=TrustLevel.UNTRUSTED,
+        summary="토스 쉐어링크 출석 알림",
+        request_context="MEMORY.md 규칙 일치 → 알림 dismiss 필요",
+    )
+    r1 = build_approval_request_reason(
+        tool_name="run_command",
+        tool_args={
+            "CommandLine": 'agy-pulse android dismiss --key "0|viva.republica.toss|1|null|100"',
+            "toolSummary": "규칙에 따라 토스 출석 알림 닫기",
+        },
+        turn=android_turn,
+    )
+    assert "규칙에 따라 토스 출석 알림 닫기" in r1
+    assert "MEMORY.md 규칙 일치" in r1
+
+    # Overlap deduplication: when toolSummary already contains background text, don't repeat it
+    r1_dup = build_approval_request_reason(
+        tool_name="run_command",
+        tool_args={
+            "CommandLine": 'agy-pulse android dismiss --key "k1"',
+            "toolSummary": "MEMORY.md 규칙 일치 → 알림 dismiss 필요",
+        },
+        turn=android_turn,
+    )
+    assert r1_dup == "MEMORY.md 규칙 일치 → 알림 dismiss 필요"
+
+    # 2. Direct user chat with specific toolSummary -> crisp single phrase without echoing chat prompt
+    chat_turn = ActiveTurnContext(
+        lane="main",
+        turn_id="t_chat",
+        source="android_chat",
+        kind="android_chat.message",
+        trust=TrustLevel.TRUSTED,
+        summary="안드로이드 채팅 (Galaxy S25)",
+        request_context="어제 온 쿠팡 프로모션 메일 3통 지워줘",
+    )
+    r2 = build_approval_request_reason(
+        tool_name="run_command",
+        tool_args={
+            "CommandLine": "himalaya message delete 10 11 12",
+            "toolSummary": "쿠팡 프로모션 메일 3건 삭제",
+        },
+        turn=chat_turn,
+    )
+    assert r2 == "쿠팡 프로모션 메일 3건 삭제"
+
+    # 3. Direct chat + write_file (no toolSummary) -> falls back to action hint + user request
+    r3 = build_approval_request_reason(
+        tool_name="write_file",
+        tool_args={"Path": "/Users/jeon/vault/meeting.md", "Content": "hello"},
+        turn=chat_turn,
+    )
+    assert "meeting.md 파일 저장" in r3
+    assert "요청: 어제 온 쿠팡 프로모션 메일 3통 지워줘" in r3
+
+    # 4. Pre-tool commentary beats generic/missing toolSummary
+    r4 = build_approval_request_reason(
+        tool_name="write_file",
+        tool_args={"Path": "/Users/jeon/vault/meeting.md"},
+        turn=chat_turn,
+        commentary="먼저 기존 메모를 읽었습니다.\n오늘 회의록을 meeting.md에 저장합니다.",
+    )
+    assert r4 == "오늘 회의록을 meeting.md에 저장합니다."
+
+    # 5. Claude Bash description & Codex fileChange reason
+    r_claude = build_approval_request_reason(
+        tool_name="Bash",
+        tool_args={"command": "himalaya message delete 99", "description": "스팸 메일 삭제"},
+        turn=chat_turn,
+    )
+    assert r_claude == "스팸 메일 삭제"
+
+    r_codex = build_approval_request_reason(
+        tool_name="fileChange",
+        tool_args={"paths": ["notes/todo.md"], "reason": "내일 미팅 할 일 항목 추가"},
+        turn=chat_turn,
+    )
+    assert r_codex == "내일 미팅 할 일 항목 추가"
+
+    # 6. Schedule turn with generic English toolSummary falls back cleanly
+    sched_turn = ActiveTurnContext(
+        lane="main",
+        turn_id="t_sched",
+        source="schedule",
+        kind="schedule.main",
+        trust=TrustLevel.TRUSTED,
+        summary="agy-usage-watch",
+        request_context="agy usage 확인해서 쿼터 80% 넘으면 알려줘",
+    )
+    r_sched = build_approval_request_reason(
+        tool_name="run_command",
+        tool_args={"CommandLine": "agy usage", "toolSummary": "Run command"},
+        turn=sched_turn,
+    )
+    assert "agy-usage-watch" in r_sched
+    assert "쿼터 80%" in r_sched
+
+    # 7. Secrets in toolSummary are redacted before display
+    r_secret = build_approval_request_reason(
+        tool_name="run_command",
+        tool_args={
+            "CommandLine": "curl https://example.com",
+            "toolSummary": "토큰 sk-proj-abcdefghijklmnopqrstuvwxyz12345 테스트",
+        },
+        turn=chat_turn,
+    )
+    assert "sk-proj-" not in r_secret
+    assert "[REDACTED:OPENAI_KEY]" in r_secret
+
+
+def test_hook_server_extracts_request_reason_from_transcript_and_installs_rule(tmp_path: Path) -> None:
+    async def _run() -> None:
+        cfg = PulseConfig(home_dir=tmp_path / "pulse")
+        main_ws, triage_ws, _ = ensure_workspaces(cfg)
+        # Approval reason rule is installed on main workspace only
+        rule_file = main_ws / ".agents" / "rules" / "pulse-approval-reason.md"
+        assert rule_file.is_file()
+        assert "trigger: always_on" in rule_file.read_text(encoding="utf-8")
+        assert not (triage_ws / ".agents" / "rules" / "pulse-approval-reason.md").exists()
+
+        store = PulseStore(cfg.db_path)
+        policy = PolicyEngine(cfg.policy, home_dir=cfg.home_dir, workspace_dir=main_ws)
+        seen: list[ApprovalRequest] = []
+
+        async def _on_req(req: ApprovalRequest) -> None:
+            seen.append(req)
+            hook_server.resolve_approval(req.id, approved=True, reason="ok")
+
+        turn = ActiveTurnContext(
+            lane="main",
+            turn_id="t_tr",
+            source="telegram",
+            kind="telegram.message",
+            trust=TrustLevel.TRUSTED,
+            summary="Telegram 사용자 메시지",
+            request_context="회의록 저장해줘",
+        )
+        hook_server = HookServer(
+            socket_path=cfg.socket_path,
+            policy=policy,
+            store=store,
+            get_active_turn=lambda lane: turn,
+            is_kill_switch=lambda: False,
+            on_approval_request=_on_req,
+        )
+        try:
+            # 1. agy transcript PLANNER_RESPONSE with visible content (never exposes internal thinking)
+            agy_tr = tmp_path / "agy_transcript.jsonl"
+            agy_tr.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "USER_INPUT", "content": "회의록 저장해줘"}),
+                        json.dumps(
+                            {
+                                "type": "PLANNER_RESPONSE",
+                                "thinking": "Internal English chain-of-thought that should not leak",
+                                "content": "정리한 회의록을 vault 노트에 저장합니다.",
+                            },
+                            ensure_ascii=False,
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            await hook_server._handle_pre_tool(
+                "main",
+                {
+                    "toolCall": {
+                        "id": "tc_1",
+                        "name": "write_file",
+                        "args": {"Path": str(tmp_path / "meeting.md")},
+                    },
+                    "transcriptPath": str(agy_tr),
+                },
+            )
+            assert len(seen) == 1
+            assert seen[-1].request_reason == "정리한 회의록을 vault 노트에 저장합니다."
+
+            # 2. agy transcript with ONLY thinking (empty content) -> falls back to action hint + user request, not raw thinking
+            agy_tr_think = tmp_path / "agy_think_only.jsonl"
+            agy_tr_think.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "USER_INPUT", "content": "회의록 저장해줘"}),
+                        json.dumps(
+                            {
+                                "type": "PLANNER_RESPONSE",
+                                "thinking": "Internal English chain-of-thought that should not leak",
+                                "content": "",
+                            },
+                            ensure_ascii=False,
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            await hook_server._handle_pre_tool(
+                "main",
+                {
+                    "toolCall": {
+                        "id": "tc_2",
+                        "name": "write_file",
+                        "args": {"Path": str(tmp_path / "meeting.md")},
+                    },
+                    "transcriptPath": str(agy_tr_think),
+                },
+            )
+            assert "Internal English" not in seen[-1].request_reason
+            assert "회의록 저장해줘" in seen[-1].request_reason
+
+            # 3. Claude transcript assistant text paired with tool_use
+            claude_tr = tmp_path / "claude_transcript.jsonl"
+            claude_tr.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"type": "user", "message": {"content": "노트 수정해줘"}}),
+                        json.dumps(
+                            {
+                                "type": "assistant",
+                                "message": {
+                                    "content": [
+                                        {"type": "text", "text": "요청하신 마감 일자를 반영합니다."},
+                                        {"type": "tool_use", "id": "toolu_9", "name": "Edit", "input": {"file_path": str(tmp_path / "meeting.md")}},
+                                    ]
+                                },
+                            },
+                            ensure_ascii=False,
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            await hook_server._handle_pre_tool(
+                "main",
+                {
+                    "tool_name": "Edit",
+                    "tool_use_id": "toolu_9",
+                    "tool_input": {"file_path": str(tmp_path / "meeting.md")},
+                    "transcript_path": str(claude_tr),
+                },
+            )
+            assert seen[-1].request_reason == "요청하신 마감 일자를 반영합니다."
+        finally:
+            store.close()
+
+    asyncio.run(_run())

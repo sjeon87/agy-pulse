@@ -11,6 +11,7 @@ from typing import Any
 
 from agy_pulse.agy_pipe import AgyPipeError, BasePipeWorker, StepCallback
 from agy_pulse.types import ActiveTurnContext, TurnResult, TurnUsage
+from agy_pulse.workspace import APPROVAL_REASON_PROMPT
 
 log = logging.getLogger(__name__)
 
@@ -51,6 +52,7 @@ class ClaudePipeWorker(BasePipeWorker):
         else:
             perm_mode = "plan" if self.mode == "plan" else "default"
             argv += ["--permission-mode", perm_mode]
+            argv += ["--append-system-prompt", APPROVAL_REASON_PROMPT]
             if self.pipe_cfg.claude_effort:
                 argv += ["--effort", self.pipe_cfg.claude_effort]
             if resume_conversation_id:
@@ -145,11 +147,14 @@ class ClaudePipeWorker(BasePipeWorker):
                     message = ev.get("message") or {}
                     content = message.get("content") or []
                     if isinstance(content, list):
+                        msg_texts: list[str] = []
+                        has_tool_use = False
                         for block in content:
                             if not isinstance(block, dict):
                                 continue
                             btype = block.get("type")
                             if btype == "tool_use":
+                                has_tool_use = True
                                 tname = str(block.get("name") or "")
                                 if tname:
                                     tools_called.append(tname)
@@ -157,6 +162,11 @@ class ClaudePipeWorker(BasePipeWorker):
                                 txt = str(block.get("text") or "")
                                 if txt:
                                     assistant_texts.append(txt)
+                                    msg_texts.append(txt)
+                        if has_tool_use:
+                            turn_context.latest_commentary = "\n".join(msg_texts).strip()
+                        else:
+                            turn_context.latest_commentary = ""
                     usage = message.get("usage")
                     if isinstance(usage, dict):
                         step_in = (

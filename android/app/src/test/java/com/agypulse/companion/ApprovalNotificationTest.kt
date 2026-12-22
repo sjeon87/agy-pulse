@@ -65,7 +65,9 @@ class ApprovalNotificationTest {
             lane = "main",
             toolName = "run_command",
             summary = "agy-pulse android call ui.tap --params '{\"text\":\"보내기\"}'",
-            reason = "외부 이벤트 턴에서 화면 조작 도구 실행",
+            reason = "사용자 답장 전송 버튼 탭 · 외부 이벤트 턴에서 화면 조작 도구 실행",
+            requestReason = "사용자 답장 전송 버튼 탭",
+            policyReason = "외부 이벤트 턴에서 화면 조작 도구 실행",
             turnSource = "android",
             turnTrust = "untrusted",
             canAlwaysAllow = true,
@@ -76,7 +78,9 @@ class ApprovalNotificationTest {
         val untrusted = ApprovalNotificationHelper.formatApprovalContent(untrustedFrame)
         assertEquals("🔐 도구 실행 승인 (run_command)", untrusted.title)
         assertEquals("⚠️ 비신뢰 · android", untrusted.subText)
+        assertTrue(untrusted.collapsedText.startsWith("사용자 답장 전송 버튼 탭 · "))
         assertTrue(untrusted.collapsedText.contains("ui.tap"))
+        assertTrue(untrusted.expandedText.startsWith("요청 이유: 사용자 답장 전송 버튼 탭"))
         assertTrue(untrusted.expandedText.contains("사유: 외부 이벤트 턴에서 화면 조작 도구 실행"))
         assertTrue(untrusted.expandedText.contains("항상 허용 시: 안드로이드 ui.tap (비신뢰 포함)"))
         assertTrue(untrusted.expandedText.contains("출처: android (⚠️ 외부/비신뢰)"))
@@ -88,6 +92,8 @@ class ApprovalNotificationTest {
             turnSource = "android_chat",
             turnTrust = "trusted",
             reason = "",
+            requestReason = "",
+            policyReason = "",
             canAlwaysAllow = false,
             allowRuleLabel = "",
             allowRuleScope = "",
@@ -95,6 +101,7 @@ class ApprovalNotificationTest {
         val trusted = ApprovalNotificationHelper.formatApprovalContent(trustedFrame)
         assertEquals("android_chat", trusted.subText)
         assertTrue(trusted.expandedText.contains("출처: android_chat (신뢰)"))
+        assertFalse(trusted.expandedText.contains("요청 이유:"))
         assertFalse(trusted.expandedText.contains("사유:"))
         assertFalse(trusted.expandedText.contains("항상 허용 시:"))
     }

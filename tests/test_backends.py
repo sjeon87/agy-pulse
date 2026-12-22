@@ -134,6 +134,7 @@ for line in sys.stdin:
         send({{"id": rid, "result": {{"turn": {{"id": turn_id, "status": "inProgress"}}}}}})
 
         if "APPROVE_CMD" in prompt:
+            send({{"method": "item/completed", "params": {{"threadId": thread_id, "turnId": turn_id, "item": {{"type": "agentMessage", "id": "m_pre", "phase": "commentary", "text": "결과를 out.txt에 기록합니다."}}}}}})
             send({{"method": "item/started", "params": {{"threadId": thread_id, "turnId": turn_id, "item": {{"type": "commandExecution", "id": "cmd_1", "command": "/bin/zsh -lc 'echo ok > out.txt'"}}}}}})
             send({{"method": "item/commandExecution/requestApproval", "id": 900 + turns, "params": {{"threadId": thread_id, "turnId": turn_id, "itemId": "cmd_1", "command": "/bin/zsh -lc 'echo ok > out.txt'", "cwd": os.getcwd()}}}})
             reply = json.loads(sys.stdin.readline())
@@ -415,10 +416,11 @@ def test_codex_pipe_worker_approvals_and_memory_injection(tmp_path: Path) -> Non
             assert res_fc.response == "MEM_DECISION=accept"
             assert len(seen_approvals) == 0
 
-            # 3. Shell command with redirection triggers Telegram approval and accepts on resolution
+            # 3. Shell command with redirection triggers Telegram approval and carries Codex commentary as request_reason
             res_cmd = await worker.send_turn("APPROVE_CMD", turn_context=ctx)
             assert res_cmd.response == "CMD_DECISION=accept"
             assert len(seen_approvals) == 1
+            assert seen_approvals[0].request_reason == "결과를 out.txt에 기록합니다."
             assert worker.pid == pid1
 
             # 4. Final answer preferred over commentary

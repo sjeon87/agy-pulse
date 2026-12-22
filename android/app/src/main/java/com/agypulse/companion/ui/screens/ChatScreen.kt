@@ -1470,6 +1470,15 @@ private fun ApprovalCardItem(
             )
         }
 
+        if (msg.approvalRequestReason.isNotBlank()) {
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "이유: ${msg.approvalRequestReason}",
+                style = MaterialTheme.typography.bodySmall,
+                color = c.textPrimary,
+            )
+        }
+
         Spacer(Modifier.height(8.dp))
 
         Surface(

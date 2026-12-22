@@ -17,6 +17,7 @@ from agy_pulse.security import (
     is_sensitive_path,
     is_within_dir,
     parse_safe_single_command,
+    redact_secrets,
 )
 from agy_pulse.types import ActiveTurnContext, AllowlistRule, TrustLevel
 
@@ -223,6 +224,254 @@ def summarize_tool_call(tool_name: str, args: dict[str, Any]) -> str:
         return f"{tool_name}: {target}"
     compact = _truncate_summary(json.dumps(args, ensure_ascii=False), 220)
     return f"{tool_name}: {compact}"
+
+
+_GENERIC_TOOL_INTENTS: frozenset[str] = frozenset(
+    {
+        "run command",
+        "run shell command",
+        "execute command",
+        "execute shell command",
+        "shell command",
+        "bash",
+        "shell",
+        "command",
+        "tool",
+        "run tool",
+        "명령 실행",
+        "셸 명령 실행",
+        "도구 실행",
+    }
+)
+
+_GENERIC_TURN_SUMMARIES: frozenset[str] = frozenset(
+    {
+        "telegram 사용자 메시지",
+        "안드로이드 채팅",
+        "msg",
+        "test",
+    }
+)
+
+_ANDROID_ACTION_HINTS: dict[str, str] = {
+    "notification.reply": "안드로이드 알림에 답장 전송",
+    "notification.dismiss": "안드로이드 알림 닫기",
+    "notification.open": "안드로이드 알림 열기",
+    "screen.capture": "안드로이드 화면 캡쳐",
+    "ui.tree": "안드로이드 화면 요소 조회",
+    "ui.tap": "안드로이드 화면 탭 조작",
+    "ui.swipe": "안드로이드 화면 스와이프 조작",
+    "ui.input_text": "안드로이드 입력창 텍스트 입력",
+    "device.key": "안드로이드 시스템 키 입력",
+    "app.launch": "안드로이드 앱 실행",
+}
+
+_COMPARE_STRIP_RE = re.compile(r"[\s`'\".,:;!?()\[\]{}·—\-_/]+")
+
+
+def _clean_reason_text(raw: Any, limit: int) -> str:
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    redacted, _ = redact_secrets(text)
+    collapsed = re.sub(r"\s+", " ", redacted).strip()
+    return _truncate_summary(collapsed, limit)
+
+
+def _norm_compare(text: str) -> str:
+    return _COMPARE_STRIP_RE.sub("", text).lower()
+
+
+def _clean_commentary_line(raw: str, limit: int = 110) -> str:
+    """Extract the most relevant single short sentence from pre-tool agent commentary."""
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    lines: list[str] = []
+    in_fence = False
+    for line in text.splitlines():
+        s = line.strip()
+        if s.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence or not s:
+            continue
+        if s.lower() in ("[silent]", "silent", "no_reply", "[no_reply]"):
+            continue
+        # Strip leading markdown list/quote/heading markers
+        s = re.sub(r"^(?:[>#*\-]+|\d+[.)])\s*", "", s).strip()
+        if s:
+            lines.append(s)
+    if not lines:
+        return ""
+    # Prefer the final line right before the tool call; keep it brief
+    candidate = lines[-1]
+    return _clean_reason_text(candidate, limit)
+
+
+def _is_generic_intent(text: str, raw_cmd: str = "") -> bool:
+    low = text.strip().lower()
+    if not low or len(low) < 2:
+        return True
+    if low in _GENERIC_TOOL_INTENTS:
+        return True
+    if raw_cmd and _norm_compare(text) == _norm_compare(raw_cmd):
+        return True
+    return False
+
+
+def _extract_explicit_tool_intent(tool_name: str, tool_args: dict[str, Any]) -> str:
+    raw_cmd = ""
+    if tool_name in SHELL_TOOLS:
+        raw_cmd = normalize_shell_command(tool_args.get("CommandLine") or tool_args.get("command") or "")
+        keys: tuple[str, ...] = ("toolSummary", "description", "reason", "Description")
+    elif tool_name in FILE_WRITE_TOOLS:
+        keys = ("reason", "toolSummary", "description", "Description")
+    elif tool_name in SUBAGENT_TOOLS:
+        keys = ("description", "Description", "Role", "reason")
+    elif tool_name == "run_workflow":
+        keys = ("Description", "description", "reason")
+    else:
+        keys = ("reason", "toolSummary", "description", "Description", "message")
+
+    for key in keys:
+        val = tool_args.get(key)
+        if isinstance(val, str) and val.strip():
+            cleaned = _clean_reason_text(val, 110)
+            if cleaned and not _is_generic_intent(cleaned, raw_cmd):
+                return cleaned
+    return ""
+
+
+def _infer_tool_action_hint(tool_name: str, tool_args: dict[str, Any]) -> str:
+    if tool_name in SHELL_TOOLS:
+        cmd = normalize_shell_command(tool_args.get("CommandLine") or tool_args.get("command") or "")
+        argv = parse_safe_single_command(cmd)
+        if argv:
+            android_action = _extract_android_action(argv)
+            if android_action:
+                return _ANDROID_ACTION_HINTS.get(android_action, f"안드로이드 {android_action} 실행")
+            idx = 2 if len(argv) >= 3 and Path(argv[0]).name == "uv" and argv[1] == "run" else 0
+            prog = Path(argv[idx]).name.lower() if idx < len(argv) else ""
+            sub1 = argv[idx + 1].lower() if idx + 1 < len(argv) else ""
+            sub2 = argv[idx + 2].lower() if idx + 2 < len(argv) else ""
+            if prog == "himalaya" and sub1 == "message":
+                if sub2 == "delete":
+                    return "이메일 삭제"
+                if sub2 == "move":
+                    return "이메일 이동"
+                if sub2 in ("send", "write", "reply", "forward"):
+                    return "이메일 발송/답장"
+            if prog == "agy-pulse" and sub1 == "schedule":
+                if sub2 == "add":
+                    return "예약 작업 등록"
+                if sub2 == "delete":
+                    return "예약 작업 삭제"
+            if prog == "git":
+                if sub1 == "commit":
+                    return "Git 커밋"
+                if sub1 == "push":
+                    return "Git 푸시"
+        return ""
+
+    if tool_name in FILE_WRITE_TOOLS:
+        paths = extract_paths(tool_args)
+        verb = "파일 저장" if tool_name in ("write_file", "write_to_file", "Write") else "파일 수정"
+        if paths:
+            name = Path(paths[0]).name or paths[0]
+            extra = f" 외 {len(paths) - 1}개" if len(paths) > 1 else ""
+            return _clean_reason_text(f"{name}{extra} {verb}", 80)
+        return verb
+
+    if tool_name in ("call_mcp_tool", "mcpToolCall", "mcpElicitation") or tool_name.startswith("mcp_"):
+        canon = _canonical_mcp_name(tool_name, tool_args).strip()
+        if canon and canon != "/":
+            return _clean_reason_text(f"MCP 도구({canon}) 호출", 80)
+        return "MCP 도구 호출"
+
+    if tool_name in SUBAGENT_TOOLS:
+        return "서브에이전트 작업 위임"
+
+    return ""
+
+
+def _extract_turn_trigger_context(turn: ActiveTurnContext | None, *, brief: bool) -> str:
+    if turn is None:
+        return ""
+    src = (turn.source or "").strip().lower()
+    summary = _clean_reason_text(turn.summary, 80)
+    req_ctx = _clean_reason_text(turn.request_context, 100)
+
+    if src in ("telegram", "android_chat"):
+        if req_ctx:
+            return f"요청: {_truncate_summary(req_ctx, 75)}"
+        low_sum = summary.lower()
+        if summary and low_sum not in _GENERIC_TURN_SUMMARIES and not low_sum.startswith("안드로이드 채팅 ("):
+            return f"요청: {_truncate_summary(summary, 75)}"
+        return ""
+
+    if src == "schedule":
+        if brief:
+            label = summary or req_ctx
+            return f"예약: {_truncate_summary(label, 60)}" if label else ""
+        if summary and req_ctx and _norm_compare(summary) != _norm_compare(req_ctx):
+            return _truncate_summary(f"예약 '{_truncate_summary(summary, 35)}' — {req_ctx}", 120)
+        label = summary or req_ctx
+        return f"예약: {_truncate_summary(label, 90)}" if label else ""
+
+    if req_ctx:
+        if not brief and summary and _norm_compare(summary) not in _norm_compare(req_ctx) and _norm_compare(req_ctx) not in _norm_compare(summary):
+            return _truncate_summary(f"{req_ctx} ({_truncate_summary(summary, 40)})", 120)
+        return _truncate_summary(req_ctx, 100)
+
+    if summary and summary.lower() not in _GENERIC_TURN_SUMMARIES:
+        return _truncate_summary(summary, 90)
+    return ""
+
+
+def build_approval_request_reason(
+    *,
+    tool_name: str,
+    tool_args: dict[str, Any],
+    turn: ActiveTurnContext | None = None,
+    commentary: str = "",
+) -> str:
+    """Build a brief, secret-redacted explanation of why the agent is requesting this tool call."""
+    tool_intent = _extract_explicit_tool_intent(tool_name, tool_args)
+    if not tool_intent:
+        tool_intent = _clean_commentary_line(commentary, limit=110)
+
+    action_hint = _infer_tool_action_hint(tool_name, tool_args)
+    src = (turn.source if turn else "").strip().lower()
+    is_direct_chat = src in ("telegram", "android_chat")
+
+    if tool_intent:
+        if is_direct_chat:
+            return _clean_reason_text(tool_intent, 180)
+        bg = _extract_turn_trigger_context(turn, brief=True)
+        if bg:
+            ni = _norm_compare(tool_intent)
+            nb = _norm_compare(bg)
+            if nb and nb in ni:
+                return _clean_reason_text(tool_intent, 180)
+            if ni and ni in nb:
+                return _clean_reason_text(bg, 180)
+            return _clean_reason_text(f"{tool_intent} ({bg})", 180)
+        return _clean_reason_text(tool_intent, 180)
+
+    trigger = _extract_turn_trigger_context(turn, brief=False)
+    if trigger:
+        if action_hint:
+            na = _norm_compare(action_hint)
+            nt = _norm_compare(trigger)
+            if na and na not in nt:
+                return _clean_reason_text(f"{action_hint} ({trigger})", 180)
+        return _clean_reason_text(trigger, 180)
+
+    if action_hint:
+        return _clean_reason_text(action_hint, 180)
+
+    return ""
 
 
 _ANDROID_SUBCMD_TO_CANON: dict[str, str] = {
@@ -712,9 +961,9 @@ class PolicyEngine:
                 )
 
             why = (
-                "Untrusted event triggered file write"
+                "비신뢰 이벤트의 파일 쓰기"
                 if trust == TrustLevel.UNTRUSTED
-                else f"File write requires approval ({mode} mode)"
+                else f"파일 쓰기 승인 필요 ({mode} 모드)"
             )
             return PolicyDecision("ask", why, summary)
 
@@ -742,7 +991,7 @@ class PolicyEngine:
                     out_path = _extract_cli_out_path(safe_argv)
                     if out_path is not None:
                         if not out_path.strip():
-                            return PolicyDecision("ask", "Android --out path is empty", summary)
+                            return PolicyDecision("ask", "안드로이드 --out 경로가 비어 있음", summary)
                         blocked, reason = is_sensitive_path(
                             out_path,
                             home_dir=self.home_dir,
@@ -754,7 +1003,7 @@ class PolicyEngine:
                         if not is_within_dir(out_path, self.workspace_dir, cwd=effective_cwd):
                             return PolicyDecision(
                                 "ask",
-                                f"Android output path outside workspace requires approval ({out_path})",
+                                f"워크스페이스 외부 안드로이드 출력 경로 ({out_path})",
                                 summary,
                             )
                     if mode in ("hybrid", "autonomous") and self._allow_android_trusted:
@@ -790,9 +1039,9 @@ class PolicyEngine:
                 return PolicyDecision("auto_approve", "Autonomous trusted shell command", summary)
 
             why = (
-                "Untrusted event triggered shell command"
+                "비신뢰 이벤트의 셸 명령 실행"
                 if trust == TrustLevel.UNTRUSTED
-                else "Shell command outside read-only allowlist"
+                else "읽기 전용 허용 목록 외 셸 명령"
             )
             return PolicyDecision("ask", why, summary)
 
@@ -810,7 +1059,7 @@ class PolicyEngine:
                 )
             if mode == "autonomous" and trust == TrustLevel.TRUSTED:
                 return PolicyDecision("auto_approve", f"Autonomous trusted MCP call ({canonical})", summary)
-            return PolicyDecision("ask", f"MCP tool call ({canonical}) requires approval", summary)
+            return PolicyDecision("ask", f"MCP 도구 호출 승인 필요 ({canonical})", summary)
 
         # 8. Subagent orchestration (subagent tools still hit PreToolUse individually).
         if tool_name in SUBAGENT_TOOLS:
@@ -823,7 +1072,7 @@ class PolicyEngine:
                     f"Saved allowlist rule [{matched_sub.id}]: {matched_sub.label}",
                     summary,
                 )
-            return PolicyDecision("ask", "Subagent delegation from untrusted/strict context requires approval", summary)
+            return PolicyDecision("ask", "비신뢰/엄격 컨텍스트의 서브에이전트 위임", summary)
 
         # 9. Everything else (browser mutations, workflows, image gen, etc.).
         matched_tool = self._match_dynamic_simple("tool", tool_name, trust=trust)
@@ -835,4 +1084,4 @@ class PolicyEngine:
             )
         if mode == "autonomous" and trust == TrustLevel.TRUSTED:
             return PolicyDecision("auto_approve", "Autonomous trusted tool call", summary)
-        return PolicyDecision("ask", f"Tool {tool_name} requires user approval", summary)
+        return PolicyDecision("ask", f"도구 실행 승인 필요 ({tool_name})", summary)

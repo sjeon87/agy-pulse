@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 import uuid
 
-from agy_pulse.policy import PolicyEngine
+from agy_pulse.policy import PolicyEngine, build_approval_request_reason
 from agy_pulse.security import redact_secrets
 from agy_pulse.store import PulseStore
 from agy_pulse.types import ActiveTurnContext, ApprovalRequest, TrustLevel
@@ -24,6 +24,83 @@ WatchdogCallback = Callable[[str], None]
 
 
 _MAX_HOOK_PAYLOAD_BYTES = 2_000_000
+_MAX_TRANSCRIPT_TAIL_BYTES = 32_768
+
+
+def _extract_transcript_commentary(
+    payload: dict[str, Any],
+    *,
+    tool_name: str = "",
+    tool_call_id: str = "",
+) -> str:
+    """Read the latest pre-tool assistant text from agy/claude transcriptPath, if present."""
+    raw_path = payload.get("transcriptPath") or payload.get("transcript_path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return ""
+    path = Path(raw_path.strip())
+    try:
+        if not path.is_file():
+            return ""
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size > _MAX_TRANSCRIPT_TAIL_BYTES:
+                fh.seek(size - _MAX_TRANSCRIPT_TAIL_BYTES)
+                chunk = fh.read(_MAX_TRANSCRIPT_TAIL_BYTES).decode("utf-8", errors="replace")
+                # Drop potentially truncated first line
+                if "\n" in chunk:
+                    chunk = chunk.split("\n", 1)[1]
+            else:
+                chunk = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+    for line in reversed(chunk.splitlines()):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+
+        rec_type = str(obj.get("type") or "")
+        # Antigravity (agy) transcript JSONL
+        if rec_type == "USER_INPUT":
+            return ""
+        if rec_type == "PLANNER_RESPONSE":
+            content = obj.get("content")
+            if isinstance(content, str) and content.strip():
+                return content.strip()
+            return ""
+
+        # Claude Code transcript JSONL
+        if rec_type == "user":
+            return ""
+        if rec_type == "assistant":
+            message = obj.get("message")
+            blocks = message.get("content") if isinstance(message, dict) else None
+            if isinstance(blocks, list):
+                texts: list[str] = []
+                matched_tool = False
+                for block in blocks:
+                    if not isinstance(block, dict):
+                        continue
+                    btype = block.get("type")
+                    if btype == "text":
+                        txt = str(block.get("text") or "").strip()
+                        if txt:
+                            texts.append(txt)
+                    elif btype == "tool_use":
+                        bid = str(block.get("id") or "")
+                        bname = str(block.get("name") or "")
+                        if (tool_call_id and bid == tool_call_id) or (tool_name and bname == tool_name) or (not tool_call_id and not tool_name):
+                            matched_tool = True
+                if matched_tool and texts:
+                    return "\n".join(texts).strip()
+            return ""
+    return ""
 
 
 async def _read_stream_bounded(reader: asyncio.StreamReader, max_bytes: int = _MAX_HOOK_PAYLOAD_BYTES) -> bytes:
@@ -213,6 +290,8 @@ class HookServer:
         tool_name: str,
         tool_args: dict[str, Any],
         cwd: Path | None = None,
+        *,
+        commentary: str = "",
     ) -> dict[str, Any]:
         """Evaluate a tool call via PolicyEngine and, if needed, gate on interactive Telegram approval."""
         turn = self.get_active_turn(lane)
@@ -245,6 +324,13 @@ class HookServer:
             trust=req_trust,
             cwd=cwd,
         )
+        effective_commentary = commentary or (turn.latest_commentary if turn else "")
+        request_reason = build_approval_request_reason(
+            tool_name=tool_name,
+            tool_args=tool_args,
+            turn=turn,
+            commentary=effective_commentary,
+        )
         req = ApprovalRequest(
             id=f"apr_{uuid.uuid4().hex[:8]}",
             lane=lane,
@@ -252,6 +338,7 @@ class HookServer:
             tool_args=tool_args,
             summary=decision.summary,
             reason=decision.reason,
+            request_reason=request_reason,
             turn_source=turn.source if turn else "unknown",
             turn_trust=req_trust,
             cwd=str(cwd) if cwd else "",
@@ -293,26 +380,46 @@ class HookServer:
                 log.warning("Failed to update approval notification: %s", exc)
 
         if approved:
-            self.store.audit("tool.approved", lane, req.summary, {"id": req.id, "reason": reason})
+            self.store.audit(
+                "tool.approved",
+                lane,
+                req.summary,
+                {"id": req.id, "reason": reason, "request_reason": req.request_reason},
+            )
             return {"decision": "auto_approve", "reason": reason}
 
-        self.store.audit("tool.rejected", lane, req.summary, {"id": req.id, "reason": reason})
+        self.store.audit(
+            "tool.rejected",
+            lane,
+            req.summary,
+            {"id": req.id, "reason": reason, "request_reason": req.request_reason},
+        )
         return {"decision": "deny", "reason": reason}
 
     async def _handle_pre_tool(self, lane: str, payload: dict[str, Any]) -> dict[str, Any]:
         # Support Antigravity (`toolCall: {name, args}`) as well as Claude Code / Codex (`tool_name`, `tool_input`).
         tool_call = payload.get("toolCall")
+        tool_call_id = ""
         if isinstance(tool_call, dict) and tool_call:
             tool_name = str(tool_call.get("name") or "")
             tool_args = tool_call.get("args") or {}
+            tool_call_id = str(tool_call.get("id") or "")
         else:
             tool_name = str(payload.get("tool_name") or payload.get("toolName") or "")
             tool_args = payload.get("tool_input") or payload.get("toolInput") or {}
+            tool_call_id = str(payload.get("tool_use_id") or payload.get("toolUseId") or "")
         if not isinstance(tool_args, dict):
             tool_args = {}
         cwd_raw = payload.get("cwd")
         cwd = Path(cwd_raw) if isinstance(cwd_raw, str) and cwd_raw else None
-        return await self.evaluate_and_approve(lane=lane, tool_name=tool_name, tool_args=tool_args, cwd=cwd)
+        commentary = _extract_transcript_commentary(payload, tool_name=tool_name, tool_call_id=tool_call_id)
+        return await self.evaluate_and_approve(
+            lane=lane,
+            tool_name=tool_name,
+            tool_args=tool_args,
+            cwd=cwd,
+            commentary=commentary,
+        )
 
     def _handle_post_tool(self, payload: dict[str, Any]) -> dict[str, Any]:
         result = payload.get("result")
