@@ -832,3 +832,129 @@ def test_quiet_hours_digest_vs_silent_mode_and_kv_persistence(tmp_path: Path, mo
             store.close()
 
     asyncio.run(_run())
+
+
+def test_agy_pipe_cancel_active_turn_preserves_conversation_and_avoids_error(tmp_path: Path) -> None:
+    hangable_script = f"""#!{sys.executable}
+import json, os, sys, time
+
+conv_id = "conv-keep-123"
+args = sys.argv[1:]
+for i, a in enumerate(args):
+    if a == "--conversation" and i + 1 < len(args):
+        conv_id = args[i + 1]
+
+print(json.dumps({{"event": "init", "conversation_id": conv_id}}), flush=True)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    prompt = msg["message"]["content"]
+    if "HANG_ME" in prompt:
+        print(json.dumps({{
+            "event": "step_update",
+            "step_update": {{
+                "conversation_id": conv_id,
+                "step_index": 1,
+                "state": "ACTIVE",
+                "step_type": "agent_response",
+                "text_delta": "생각하는 중...",
+            }},
+        }}), flush=True)
+        time.sleep(30)
+        continue
+    print(json.dumps({{
+        "event": "result",
+        "result": {{
+            "conversation_id": conv_id,
+            "status": "SUCCESS",
+            "response": f"RESUMED({{conv_id}}): {{prompt.splitlines()[-1]}}",
+            "duration_seconds": 0.02,
+            "num_turns": 1,
+            "usage": {{"input_tokens": 50, "output_tokens": 10, "total_tokens": 60}},
+        }},
+    }}), flush=True)
+"""
+
+    async def _run() -> None:
+        fake_bin = tmp_path / "fake_agy_hang"
+        fake_bin.write_text(hangable_script, encoding="utf-8")
+        os.chmod(fake_bin, stat.S_IRWXU)
+
+        cfg = PulseConfig(home_dir=tmp_path / "pulse")
+        cfg.agy.binary = str(fake_bin)
+        cfg.telegram.chat_id = "chat1"
+
+        main_ws, _, settings_path = ensure_workspaces(cfg)
+        store = PulseStore(cfg.db_path)
+        tg = FakeTelegram(cfg.telegram, store=store, attachments_dir=main_ws / "inbox" / "attachments")
+        main_pipe = AgyPipeWorker(
+            lane="main",
+            model=cfg.agy.main_model,
+            workspace_dir=main_ws,
+            settings_path=settings_path,
+            socket_path=cfg.socket_path,
+            home_dir=cfg.home_dir,
+            pipe_cfg=cfg.agy,
+        )
+        router = EventRouter(cfg=cfg, store=store, telegram=tg, main_pipe=main_pipe, triage_pipe=None)
+
+        await main_pipe.start()
+        try:
+            idle_pid = main_pipe.pid
+            assert idle_pid is not None
+            # Idle cancel is a no-op and preserves the warm subprocess
+            assert await main_pipe.cancel_active_turn() is False
+            assert main_pipe.pid == idle_pid
+
+            # Cancel during turn 0 (before first turn ever finishes):
+            # must NOT crash, must NOT wipe conversation_id, must NOT retry, must NOT send error msg
+            ev_hang = Event(
+                source="telegram",
+                kind="telegram.message",
+                title="msg",
+                body="HANG_ME",
+                trust=TrustLevel.TRUSTED,
+                priority=Priority.HIGH,
+                reply_chat_id="chat1",
+                bypass_triage=True,
+            )
+            turn_task = asyncio.create_task(router.handle_event(ev_hang))
+            for _ in range(100):
+                if main_pipe.conversation_id == "conv-keep-123" and main_pipe.active_turn is not None:
+                    break
+                await asyncio.sleep(0.02)
+            assert main_pipe.conversation_id == "conv-keep-123"
+
+            assert await main_pipe.cancel_active_turn() is True
+            out_cancelled = await asyncio.wait_for(turn_task, timeout=5.0)
+            assert out_cancelled is None
+            assert tg.sent == []  # No bogus "Agy 메인 파이프 오류" message
+            assert main_pipe.conversation_id == "conv-keep-123"
+            assert main_pipe.turns_in_session == 0
+
+            audits = store.recent_audits(limit=10)
+            assert any(a["category"] == "main.cancelled" for a in audits)
+
+            # Next turn cleanly respawns and resumes the preserved conversation_id
+            out_next = await router.handle_event(
+                Event(
+                    source="telegram",
+                    kind="telegram.message",
+                    title="msg",
+                    body="이어서 대답해줘",
+                    trust=TrustLevel.TRUSTED,
+                    priority=Priority.HIGH,
+                    reply_chat_id="chat1",
+                    bypass_triage=True,
+                )
+            )
+            assert out_next == "RESUMED(conv-keep-123): 이어서 대답해줘"
+            assert main_pipe.turns_in_session == 1
+        finally:
+            await main_pipe.stop()
+            store.close()
+
+    asyncio.run(_run())

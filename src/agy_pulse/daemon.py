@@ -57,6 +57,7 @@ class PulseDaemon:
         self.stop_event = asyncio.Event()
         self._queue: asyncio.PriorityQueue[tuple[int, int, Event]] = asyncio.PriorityQueue()
         self._seq = itertools.count()
+        self._cancelling_main: bool = False
 
         self.lock = ProcessLock(cfg.lock_path)
         self.store = PulseStore(cfg.db_path)
@@ -94,8 +95,10 @@ class PulseDaemon:
             socket_path=cfg.android_socket_path,
             attachments_dir=self.main_ws / "inbox" / "attachments",
             on_chat_command=self.handle_android_chat_command,
+            on_chat_cancel=self.handle_android_chat_cancel,
             on_approval_decision=self.handle_approval_callback,
             get_pending_approvals=lambda: self.hook_server.pending_requests,
+            get_typing_state=self._get_android_typing_state,
             get_daemon_prefs=self._get_daemon_prefs,
             on_daemon_prefs_update=self._handle_android_daemon_prefs_update,
         )
@@ -198,7 +201,25 @@ class PulseDaemon:
             except Exception as exc:
                 log.warning("Failed to broadcast Android approval card: %s", exc)
 
+    def _get_android_typing_state(self, device_id: str) -> tuple[bool, str]:
+        if self._cancelling_main:
+            return False, ""
+        if self.hook_server.pending_requests:
+            return True, "도구 승인 대기 중…"
+        turn = self.main_pipe.active_turn
+        if turn is None:
+            return False, ""
+        if turn.source == "android_chat":
+            if not turn.reply_device_id or turn.reply_device_id == device_id:
+                return True, "생각 중…"
+        elif turn.kind == "schedule.digest" and turn.reply_device_id == device_id:
+            return True, "브리핑 생성 중…"
+        return False, ""
+
     async def _sync_android_typing_after_approval(self) -> None:
+        if self._cancelling_main:
+            await self.android_sensor.send_typing(False, "")
+            return
         if self.hook_server.pending_requests:
             await self.android_sensor.send_typing(True, "도구 승인 대기 중…")
             return
@@ -215,6 +236,96 @@ class PulseDaemon:
                 await self.android_sensor.send_typing(True, "생각 중…", device_id=turn.reply_device_id)
         else:
             await self.android_sensor.send_typing(False, "")
+
+    async def cancel_active_turn(
+        self,
+        *,
+        actor: str = "command",
+        device_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Cancel the active main-pipe turn and any pending approvals cleanly."""
+        active_turn = self.main_pipe.active_turn
+        had_active_turn = bool(
+            active_turn is not None or getattr(self.main_pipe, "is_busy", False)
+        )
+        reason_txt = "사용자가 응답을 중지함" if actor.startswith("android:") else "턴 중단 (/cancel)"
+        rejected_approvals = 0
+        cancelled_pipe = False
+
+        self._cancelling_main = True
+        try:
+            if had_active_turn and hasattr(self.main_pipe, "mark_cancel_requested"):
+                self.main_pipe.mark_cancel_requested()
+
+            for pending_req in list(self.hook_server.pending_requests):
+                resolved = self.hook_server.resolve_approval(
+                    pending_req.id,
+                    approved=False,
+                    actor=actor,
+                    reason=reason_txt,
+                )
+                if resolved is not None:
+                    rejected_approvals += 1
+
+            if had_active_turn:
+                pipe_res = await self.main_pipe.cancel_active_turn()
+                cancelled_pipe = True if pipe_res is None else bool(pipe_res)
+
+            if self.cfg.android.enabled:
+                await self.android_sensor.send_typing(False, "")
+        finally:
+            self._cancelling_main = False
+
+        cancelled = bool(cancelled_pipe or had_active_turn or rejected_approvals > 0)
+        if cancelled:
+            self.store.audit(
+                "daemon.cancel",
+                actor,
+                f"Cancelled active turn (approvals_rejected={rejected_approvals})",
+                {
+                    "source": active_turn.source if active_turn else "",
+                    "approvals_rejected": rejected_approvals,
+                    "device_id": device_id or "",
+                },
+            )
+            # Cross-channel notification when cancelled from the other channel
+            if (
+                active_turn is not None
+                and active_turn.source == "telegram"
+                and actor.startswith("android:")
+                and self.cfg.telegram.enabled
+            ):
+                try:
+                    await self.telegram.send_message(
+                        "⏹ 안드로이드에서 현재 응답을 중지했습니다.",
+                        chat_id=active_turn.reply_chat_id,
+                    )
+                except Exception as exc:
+                    log.debug("Failed to notify Telegram of Android cancel: %s", exc)
+            elif (
+                active_turn is not None
+                and active_turn.source == "android_chat"
+                and not actor.startswith("android:")
+                and self.cfg.android.enabled
+            ):
+                try:
+                    await self.android_sensor.publish_chat_message(
+                        role="system",
+                        source="android_chat",
+                        kind="chat.cancelled",
+                        title="응답 중지됨",
+                        text="⏹ 텔레그램(/cancel)에서 현재 응답을 중지했습니다.",
+                        device_id=active_turn.reply_device_id,
+                        is_proactive=False,
+                    )
+                except Exception as exc:
+                    log.debug("Failed to notify Android of Telegram cancel: %s", exc)
+
+        return {
+            "cancelled": cancelled,
+            "approvals_rejected": rejected_approvals,
+            "active_source": active_turn.source if active_turn else "",
+        }
 
     async def _on_approval_resolved(self, req: ApprovalRequest, approved: bool, reason: str) -> None:
         if self.cfg.telegram.enabled:
@@ -398,17 +509,10 @@ class PulseDaemon:
             return await self._handle_android_telegram_command(arg)
 
         if cmd == "/cancel":
-            for pending_req in list(self.hook_server.pending_requests):
-                self.hook_server.resolve_approval(
-                    pending_req.id,
-                    approved=False,
-                    actor="command",
-                    reason="턴 중단 (/cancel)",
-                )
-            await self.main_pipe.cancel_active_turn()
-            if self.cfg.android.enabled:
-                await self.android_sensor.send_typing(False, "")
-            return "⏹ 현재 메인 파이프 턴을 중단했습니다. 다음 메시지에서 기존 대화를 이어갑니다."
+            res = await self.cancel_active_turn(actor="telegram")
+            if res["cancelled"]:
+                return "⏹ 현재 메인 파이프 턴을 중단했습니다. 다음 메시지에서 기존 대화를 이어갑니다."
+            return "ℹ️ 현재 실행 중인 메인 턴이 없습니다."
 
         # Unknown slash command -> let agy handle it normally if desired
         return None
@@ -517,7 +621,15 @@ class PulseDaemon:
                 return "누적된 다이제스트 항목이 없습니다."
             asyncio.create_task(self.router.run_digest_briefing(reply_device_id=device_id))
             return f"📰 다이제스트 {count}건을 정리해 브리핑을 생성합니다…"
+        if cmd == "/cancel":
+            res = await self.cancel_active_turn(actor=f"android:{device_id}", device_id=device_id)
+            if res["cancelled"]:
+                return "⏹ 현재 메인 파이프 턴을 중단했습니다. 다음 메시지에서 기존 대화를 이어갑니다."
+            return "ℹ️ 현재 실행 중인 메인 턴이 없습니다."
         return await self.handle_telegram_command("", cmd, arg)
+
+    async def handle_android_chat_cancel(self, device_id: str) -> dict[str, Any]:
+        return await self.cancel_active_turn(actor=f"android:{device_id}", device_id=device_id)
 
     async def _bg_rotate_android(self, device_id: str) -> None:
         await self.router.flush_and_rotate_main()

@@ -288,7 +288,15 @@ def test_android_typing_cleared_after_non_android_approval_and_multi_device(tmp_
             assert (True, "생각 중…", "dev-a") in typing_calls
             assert (False, "", "dev-b") in typing_calls
 
-            # 4) /cancel rejects any pending approvals and clears typing indicator.
+            # 4) /cancel rejects any pending approvals, notifies android_chat turn, and clears typing indicator.
+            published_notices: list[dict] = []
+
+            async def _fake_publish(**kwargs):
+                published_notices.append(kwargs)
+                return kwargs
+
+            monkeypatch.setattr(daemon.android_sensor, "publish_chat_message", _fake_publish)
+
             fut = loop.create_future()
             req_cancel = _make_req("apr_cancel_1", "telegram")
             daemon.hook_server._pending[req_cancel.id] = (req_cancel, fut)
@@ -296,6 +304,14 @@ def test_android_typing_cleared_after_non_android_approval_and_multi_device(tmp_
             reply = await daemon.handle_telegram_command("1001", "/cancel", "")
             assert reply and "중단" in reply
             assert fut.done() and fut.result()[0] is False
+            assert typing_calls[-1] == (False, "", None)
+            assert any(p.get("kind") == "chat.cancelled" for p in published_notices)
+
+            # 5) /cancel when idle reports no active turn and still clears typing indicator.
+            daemon.main_pipe.active_turn = None
+            typing_calls.clear()
+            reply_idle = await daemon.handle_telegram_command("1001", "/cancel", "")
+            assert reply_idle and "실행 중인 메인 턴이 없습니다" in reply_idle
             assert typing_calls[-1] == (False, "", None)
         finally:
             daemon.store.close()

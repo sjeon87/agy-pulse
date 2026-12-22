@@ -556,6 +556,19 @@ class EventRouter:
             },
         )
 
+        if res.status == "CANCELLED":
+            self.store.audit(
+                "main.cancelled",
+                ev.source,
+                f"Cancelled turn ({ev.kind}, tools={len(res.tools_called)})",
+                {
+                    "conversation_id": res.conversation_id,
+                    "tools": res.tools_called,
+                    "duration_s": round(res.duration_seconds, 2),
+                },
+            )
+            return None
+
         if res.status != "SUCCESS":
             err_msg = f"⚠️ Agy 턴 실패 ({res.status}): {res.error or '알 수 없는 오류'}"
             if is_android_chat and self.android_sensor is not None:
@@ -693,7 +706,16 @@ class EventRouter:
             reply_chat_id=reply_chat_id,
             reply_device_id=reply_device_id,
         )
-        res = await self.main_pipe.send_turn(prompt, turn_context=ctx)
+        if reply_device_id and self.android_sensor is not None:
+            await self.android_sensor.send_typing(True, "브리핑 생성 중…", device_id=reply_device_id)
+        try:
+            res = await self.main_pipe.send_turn(prompt, turn_context=ctx)
+        finally:
+            if reply_device_id and self.android_sensor is not None:
+                await self.android_sensor.send_typing(False, "", device_id=reply_device_id)
+        if res.status == "CANCELLED":
+            self.store.audit("main.cancelled", "schedule", "Cancelled digest briefing")
+            return None
         if res.status == "SUCCESS" and not is_silent_response(res.response):
             safe_resp, _ = redact_secrets(res.response)
             if reply_device_id and self.android_sensor is not None:

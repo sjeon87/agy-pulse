@@ -55,6 +55,7 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -97,6 +98,7 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
@@ -133,6 +135,7 @@ private val QUICK_COMMANDS = listOf(
     QuickSlashCommand("/backend", "/backend ", sendImmediately = false),
     QuickSlashCommand("/new", "/new"),
     QuickSlashCommand("/rotate", "/rotate"),
+    QuickSlashCommand("/cancel", "/cancel"),
     QuickSlashCommand("/stop", "/stop"),
     QuickSlashCommand("/resume", "/resume"),
     QuickSlashCommand("/help", "/help"),
@@ -180,6 +183,7 @@ fun ChatScreen(
     pendingAttachments: List<ChatAttachmentPayload>,
     attachmentError: String?,
     onSendMessage: (String) -> Unit,
+    onCancelTurn: () -> Unit,
     onAttachUris: (List<Uri>) -> Unit,
     onRemoveAttachment: (Int) -> Unit,
     onDismissAttachmentError: () -> Unit,
@@ -258,6 +262,7 @@ fun ChatScreen(
                 bridgeState = bridgeState,
                 sendScrollSignal = sendScrollSignal,
                 onQuickPrompt = sendWithScroll,
+                onCancelTurn = onCancelTurn,
                 onDecideApproval = onDecideApproval,
                 modifier = Modifier
                     .weight(1f)
@@ -432,26 +437,46 @@ fun ChatScreen(
 
                     Spacer(Modifier.width(4.dp))
 
-                    Box(
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (canSend) {
-                                    Brush.linearGradient(listOf(c.accent, c.accentEnd))
-                                } else {
-                                    SolidColor(c.surfaceElevated)
-                                },
-                            )
-                            .clickable(enabled = canSend) { submitDraft() },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.Send,
-                            contentDescription = "전송",
-                            tint = if (canSend) Color.White else c.textMuted,
-                            modifier = Modifier.size(18.dp),
+                    val isThinking = bridgeState.typing.active
+                    val isCancelling = bridgeState.typing.cancelling
+
+                    if (isThinking && canSend) {
+                        CancelThinkingButton(
+                            size = 38.dp,
+                            cancelling = isCancelling,
+                            onClick = onCancelTurn,
                         )
+                        Spacer(Modifier.width(5.dp))
+                    }
+
+                    if (isThinking && !canSend) {
+                        CancelThinkingButton(
+                            size = 40.dp,
+                            cancelling = isCancelling,
+                            onClick = onCancelTurn,
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (canSend) {
+                                        Brush.linearGradient(listOf(c.accent, c.accentEnd))
+                                    } else {
+                                        SolidColor(c.surfaceElevated)
+                                    },
+                                )
+                                .clickable(enabled = canSend) { submitDraft() },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.Send,
+                                contentDescription = "전송",
+                                tint = if (canSend) Color.White else c.textMuted,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -467,6 +492,7 @@ private fun ChatMessageTimeline(
     bridgeState: BridgeRuntimeState,
     sendScrollSignal: Int,
     onQuickPrompt: (String) -> Unit,
+    onCancelTurn: () -> Unit,
     onDecideApproval: (approvalId: String, approved: Boolean, always: Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -951,7 +977,11 @@ private fun ChatMessageTimeline(
 
             if (bridgeState.typing.active) {
                 item(key = "typing_indicator") {
-                    TypingBubble(label = bridgeState.typing.label.ifBlank { "생각 중…" })
+                    TypingBubble(
+                        label = bridgeState.typing.label.ifBlank { "생각 중…" },
+                        cancelling = bridgeState.typing.cancelling,
+                        onCancel = onCancelTurn,
+                    )
                 }
             }
         }
@@ -1435,7 +1465,11 @@ private fun SystemMessageCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            PulseBadge(text = "명령 응답", textColor = c.textSecondary, bgColor = c.surfaceElevated)
+            PulseBadge(
+                text = msg.title.ifBlank { "명령 응답" },
+                textColor = c.textSecondary,
+                bgColor = c.surfaceElevated,
+            )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     text = timeFmt.format(Date(msg.timestampMs)),
@@ -1637,24 +1671,99 @@ private fun ApprovalCardItem(
 }
 
 @Composable
-private fun TypingBubble(label: String) {
+private fun CancelThinkingButton(
+    size: Dp,
+    cancelling: Boolean,
+    onClick: () -> Unit,
+) {
+    val c = PulseThemeColors
+    Box(
+        modifier = Modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(if (cancelling) c.crimsonSoft else c.crimson)
+            .border(1.dp, c.crimsonBorder, CircleShape)
+            .clickable(enabled = !cancelling, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (cancelling) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(16.dp),
+                strokeWidth = 2.dp,
+                color = c.crimson,
+            )
+        } else {
+            Icon(
+                Icons.Default.Stop,
+                contentDescription = "생각 중지",
+                tint = Color.White,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun TypingBubble(
+    label: String,
+    cancelling: Boolean,
+    onCancel: () -> Unit,
+) {
     val c = PulseThemeColors
     Surface(
         color = c.surface,
         shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(1.dp, c.border),
+        border = BorderStroke(1.dp, if (cancelling) c.crimsonBorder else c.border),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+            modifier = Modifier.padding(
+                start = 14.dp,
+                end = if (cancelling) 14.dp else 8.dp,
+                top = if (cancelling) 9.dp else 7.dp,
+                bottom = if (cancelling) 9.dp else 7.dp,
+            ),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(9.dp),
         ) {
             CircularProgressIndicator(
                 modifier = Modifier.size(14.dp),
                 strokeWidth = 2.dp,
-                color = c.accent,
+                color = if (cancelling) c.crimson else c.accent,
             )
-            Text(text = label, style = MaterialTheme.typography.bodySmall, color = c.textSecondary)
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (cancelling) c.crimson else c.textSecondary,
+            )
+            if (!cancelling) {
+                Surface(
+                    color = c.crimsonSoft,
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(1.dp, c.crimsonBorder),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(onClick = onCancel),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.Stop,
+                            contentDescription = "생각 중지",
+                            tint = c.crimson,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = "중지",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = c.crimson,
+                        )
+                    }
+                }
+            }
         }
     }
 }

@@ -11,6 +11,7 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import signal
 import sys
 import time
 from typing import Any
@@ -82,13 +83,55 @@ class BasePipeWorker:
         self._watchdog_pause_started: float | None = None
         self._watchdog_paused_total: float = 0.0
 
+        # Active turn cancellation coordination
+        self._cancel_requested_turn_id: str | None = None
+        self._cancel_requested_any: bool = False
+        self._turn_done_event: asyncio.Event | None = None
+
     @property
     def is_running(self) -> bool:
         return self._proc is not None and self._proc.returncode is None
 
     @property
+    def is_busy(self) -> bool:
+        return self.active_turn is not None or self._turn_lock.locked()
+
+    @property
     def pid(self) -> int | None:
         return self._proc.pid if self.is_running and self._proc is not None else None
+
+    def mark_cancel_requested(self) -> bool:
+        """Synchronously mark any active turn as cancelled before unblocking hooks/pipes."""
+        turn = self.active_turn
+        if turn is not None:
+            self._cancel_requested_turn_id = turn.turn_id
+            return True
+        if self._turn_lock.locked():
+            self._cancel_requested_any = True
+            return True
+        return False
+
+    def _is_turn_cancelled(self, turn_id: str) -> bool:
+        return self._cancel_requested_any or self._cancel_requested_turn_id == turn_id
+
+    def _cancelled_result(
+        self,
+        *,
+        duration_seconds: float,
+        last_step_input: int,
+        tools_called: list[str],
+    ) -> TurnResult:
+        return TurnResult(
+            conversation_id=self.conversation_id or "",
+            status="CANCELLED",
+            response="",
+            error="Turn cancelled by user",
+            duration_seconds=duration_seconds,
+            num_turns=self.turns_in_session,
+            last_step_input_tokens=last_step_input,
+            usage=self.cumulative_usage,
+            tools_called=tools_called,
+        )
 
     def pause_watchdog(self) -> None:
         if not self._watchdog_paused:
@@ -157,13 +200,14 @@ class BasePipeWorker:
             start_new_session=True,
         )
         self.started_at = datetime.now(timezone.utc)
-        self._stderr_task = asyncio.create_task(self._drain_stderr(), name=f"{self.backend}-stderr-{self.lane}")
+        self._stderr_task = asyncio.create_task(self._drain_stderr(self._proc), name=f"{self.backend}-stderr-{self.lane}")
 
-    async def _drain_stderr(self) -> None:
-        assert self._proc is not None and self._proc.stderr is not None
+    async def _drain_stderr(self, proc: asyncio.subprocess.Process) -> None:
+        if proc.stderr is None:
+            return
         try:
             while True:
-                line = await self._proc.stderr.readline()
+                line = await proc.stderr.readline()
                 if not line:
                     break
                 text = line.decode("utf-8", errors="replace").rstrip()
@@ -178,6 +222,8 @@ class BasePipeWorker:
     async def stop(self) -> None:
         proc = self._proc
         self._proc = None
+        stderr_task = self._stderr_task
+        self._stderr_task = None
         if proc is not None:
             try:
                 if proc.stdin and not proc.stdin.is_closing():
@@ -186,23 +232,25 @@ class BasePipeWorker:
                 pass
             if proc.returncode is None:
                 try:
-                    proc.terminate()
-                    await asyncio.wait_for(proc.wait(), timeout=5.0)
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        proc.terminate()
+                    await asyncio.wait_for(proc.wait(), timeout=3.0)
                 except asyncio.TimeoutError:
                     try:
-                        os.killpg(proc.pid, 9)
-                    except OSError:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError, OSError):
                         proc.kill()
                     await proc.wait()
                 except ProcessLookupError:
                     pass
-        if self._stderr_task is not None:
-            self._stderr_task.cancel()
+        if stderr_task is not None:
+            stderr_task.cancel()
             try:
-                await self._stderr_task
+                await stderr_task
             except asyncio.CancelledError:
                 pass
-            self._stderr_task = None
 
     async def rotate_session(self) -> None:
         async with self._turn_lock:
@@ -221,9 +269,12 @@ class BasePipeWorker:
             await self.stop()
             await self.start(resume_conversation_id=saved_conv)
 
-    async def cancel_active_turn(self) -> None:
-        """Force-stop a stuck turn and allow next turn to cleanly resume the saved conversation."""
+    async def cancel_active_turn(self) -> bool:
+        """Force-stop an active turn while preserving the saved conversation ID for the next turn."""
+        if not self.mark_cancel_requested():
+            return False
         await self.stop()
+        return True
 
     async def send_turn(
         self,
@@ -237,33 +288,65 @@ class BasePipeWorker:
             self.pipe_cfg.triage_timeout_seconds if self.lane == "triage" else self.pipe_cfg.turn_timeout_seconds
         )
         async with self._turn_lock:
+            self.active_turn = turn_context
+            self._turn_done_event = asyncio.Event()
+            turn_start = time.monotonic()
             try:
-                return await self._run_turn_locked(
-                    prompt,
-                    turn_context=turn_context,
-                    timeout=effective_timeout,
-                    on_step=on_step,
-                )
-            except AgyPipeError:
-                # If resuming an old conversation failed immediately, retry once on a fresh conversation.
-                if self.conversation_id and self.turns_in_session == 0:
-                    log.warning(
-                        "[%s/%s] Resume failed on %s; retrying with fresh session",
-                        self.backend,
-                        self.lane,
-                        self.conversation_id,
-                    )
-                    await self.stop()
-                    self.conversation_id = None
-                    if self.on_conversation_id:
-                        self.on_conversation_id("")
+                try:
                     return await self._run_turn_locked(
                         prompt,
                         turn_context=turn_context,
                         timeout=effective_timeout,
                         on_step=on_step,
                     )
-                raise
+                except AgyPipeError:
+                    if self._is_turn_cancelled(turn_context.turn_id):
+                        return self._cancelled_result(
+                            duration_seconds=time.monotonic() - turn_start,
+                            last_step_input=self.last_step_input_tokens,
+                            tools_called=[],
+                        )
+                    # If resuming an old conversation failed immediately, retry once on a fresh conversation.
+                    if self.conversation_id and self.turns_in_session == 0:
+                        log.warning(
+                            "[%s/%s] Resume failed on %s; retrying with fresh session",
+                            self.backend,
+                            self.lane,
+                            self.conversation_id,
+                        )
+                        await self.stop()
+                        self.conversation_id = None
+                        if self.on_conversation_id:
+                            self.on_conversation_id("")
+                        self.active_turn = turn_context
+                        try:
+                            return await self._run_turn_locked(
+                                prompt,
+                                turn_context=turn_context,
+                                timeout=effective_timeout,
+                                on_step=on_step,
+                            )
+                        except AgyPipeError:
+                            if self._is_turn_cancelled(turn_context.turn_id):
+                                return self._cancelled_result(
+                                    duration_seconds=time.monotonic() - turn_start,
+                                    last_step_input=self.last_step_input_tokens,
+                                    tools_called=[],
+                                )
+                            raise
+                    raise
+            finally:
+                if self._cancel_requested_turn_id == turn_context.turn_id:
+                    self._cancel_requested_turn_id = None
+                self._cancel_requested_any = False
+                self.active_turn = None
+                self._watchdog_paused = False
+                self._watchdog_pause_started = None
+                self._watchdog_paused_total = 0.0
+                done_ev = self._turn_done_event
+                self._turn_done_event = None
+                if done_ev is not None:
+                    done_ev.set()
 
     async def _run_turn_locked(
         self,
@@ -274,6 +357,17 @@ class BasePipeWorker:
         on_step: StepCallback | None,
     ) -> TurnResult:
         raise NotImplementedError
+
+    async def _wait_proc_exit_on_cancel(self, proc: asyncio.subprocess.Process) -> None:
+        if proc.returncode is not None:
+            return
+        if self._proc is proc:
+            await self.stop()
+            return
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=3.5)
+        except asyncio.TimeoutError:
+            pass
 
     def status_dict(self) -> dict[str, Any]:
         return {
@@ -342,35 +436,64 @@ class AgyPipeWorker(BasePipeWorker):
         timeout: float,
         on_step: StepCallback | None,
     ) -> TurnResult:
-        if not self.is_running:
-            await self.start(resume_conversation_id=self.conversation_id)
-
-        assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
-
-        self.active_turn = turn_context
-        self._watchdog_paused = False
-        self._watchdog_pause_started = None
-        self._watchdog_paused_total = 0.0
         turn_start = time.monotonic()
-
-        msg = {"event": "user", "message": {"content": prompt}}
-        payload_bytes = (json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8")
-
-        try:
-            self._proc.stdin.write(payload_bytes)
-            await self._proc.stdin.drain()
-        except (BrokenPipeError, ConnectionResetError) as exc:
-            await self.stop()
-            raise AgyPipeError(f"[{self.lane}] Pipe write failed: {exc}") from exc
-
         tools_called: list[str] = []
         last_step_input = self.last_step_input_tokens
         last_step_error = ""
         commentary_step_idx: Any = None
         commentary_chunks: list[str] = []
 
+        if self._is_turn_cancelled(turn_context.turn_id):
+            return self._cancelled_result(
+                duration_seconds=time.monotonic() - turn_start,
+                last_step_input=last_step_input,
+                tools_called=tools_called,
+            )
+
+        if not self.is_running:
+            await self.start(resume_conversation_id=self.conversation_id)
+
+        proc = self._proc
+        if proc is None or proc.stdin is None or proc.stdout is None:
+            if self._is_turn_cancelled(turn_context.turn_id):
+                return self._cancelled_result(
+                    duration_seconds=time.monotonic() - turn_start,
+                    last_step_input=last_step_input,
+                    tools_called=tools_called,
+                )
+            raise AgyPipeError(f"[{self.lane}] agy pipe is not running")
+
+        self.active_turn = turn_context
+        self._watchdog_paused = False
+        self._watchdog_pause_started = None
+        self._watchdog_paused_total = 0.0
+
+        msg = {"event": "user", "message": {"content": prompt}}
+        payload_bytes = (json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8")
+
+        try:
+            proc.stdin.write(payload_bytes)
+            await proc.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError, RuntimeError) as exc:
+            await self.stop()
+            if self._is_turn_cancelled(turn_context.turn_id):
+                return self._cancelled_result(
+                    duration_seconds=time.monotonic() - turn_start,
+                    last_step_input=last_step_input,
+                    tools_called=tools_called,
+                )
+            raise AgyPipeError(f"[{self.lane}] Pipe write failed: {exc}") from exc
+
         try:
             while True:
+                if self._is_turn_cancelled(turn_context.turn_id):
+                    await self._wait_proc_exit_on_cancel(proc)
+                    return self._cancelled_result(
+                        duration_seconds=time.monotonic() - turn_start,
+                        last_step_input=last_step_input,
+                        tools_called=tools_called,
+                    )
+
                 remaining = timeout - self._effective_elapsed(turn_start)
                 if remaining <= 0:
                     await self.stop()
@@ -378,14 +501,21 @@ class AgyPipeWorker(BasePipeWorker):
 
                 poll_slice = min(1.0, remaining) if self._watchdog_paused else min(5.0, remaining)
                 try:
-                    raw_line = await asyncio.wait_for(self._proc.stdout.readline(), timeout=poll_slice)
+                    raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=poll_slice)
                 except asyncio.TimeoutError:
                     continue
 
                 if not raw_line:
-                    rc = await self._proc.wait()
+                    rc = await proc.wait()
                     tail = " | ".join(list(self._stderr_tail)[-5:])
-                    await self.stop()
+                    if self._proc is proc:
+                        await self.stop()
+                    if self._is_turn_cancelled(turn_context.turn_id):
+                        return self._cancelled_result(
+                            duration_seconds=time.monotonic() - turn_start,
+                            last_step_input=last_step_input,
+                            tools_called=tools_called,
+                        )
                     raise AgyPipeError(f"[{self.lane}] agy pipe exited unexpectedly (rc={rc}): {tail}")
 
                 line_str = raw_line.decode("utf-8", errors="replace").strip()
@@ -450,6 +580,13 @@ class AgyPipeWorker(BasePipeWorker):
                         self.conversation_id = conv_id
                         if self.on_conversation_id:
                             self.on_conversation_id(conv_id)
+                    if self._is_turn_cancelled(turn_context.turn_id):
+                        await self._wait_proc_exit_on_cancel(proc)
+                        return self._cancelled_result(
+                            duration_seconds=time.monotonic() - turn_start,
+                            last_step_input=last_step_input,
+                            tools_called=tools_called,
+                        )
                     usage_obj = TurnUsage.from_dict(res.get("usage"))
                     self.cumulative_usage = usage_obj
                     self.last_step_input_tokens = last_step_input

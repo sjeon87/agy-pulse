@@ -104,6 +104,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         app.bridgeCoordinator.sendChatMessage(text, attachments)
     }
 
+    fun cancelActiveTurn() {
+        app.bridgeCoordinator.cancelActiveTurn()
+    }
+
     fun decideApproval(approvalId: String, approved: Boolean, always: Boolean = false) {
         app.bridgeCoordinator.sendApprovalDecision(approvalId, approved, always)
     }

@@ -465,3 +465,166 @@ def test_daemon_backend_telegram_command(tmp_path: Path) -> None:
             daemon.store.close()
 
     asyncio.run(_run())
+
+
+def test_claude_and_codex_cancel_active_turn(tmp_path: Path) -> None:
+    hang_claude = f"""#!{sys.executable}
+import json, sys, time
+
+sess_id = "claude-keep-777"
+args = sys.argv[1:]
+for i, a in enumerate(args):
+    if a == "--resume" and i + 1 < len(args):
+        sess_id = args[i + 1]
+
+print(json.dumps({{"type": "system", "subtype": "init", "session_id": sess_id}}), flush=True)
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    prompt = msg["message"]["content"]
+    if "HANG_ME" in prompt:
+        time.sleep(30)
+        continue
+    print(json.dumps({{
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "session_id": sess_id,
+        "result": f"CLAUDE_OK({{sess_id}}): {{prompt}}",
+        "duration_ms": 20,
+        "num_turns": 1,
+        "usage": {{"input_tokens": 10, "output_tokens": 5}},
+    }}), flush=True)
+"""
+
+    interruptible_codex = f"""#!{sys.executable}
+import json, os, sys, threading, time
+
+thread_id = "codex-keep-888"
+turns = 0
+stop_event = threading.Event()
+active_turn_id = None
+ignore_interrupt = False
+
+def send(obj):
+    print(json.dumps(obj, ensure_ascii=False), flush=True)
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    meth = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {{}}
+    if meth == "initialize":
+        send({{"id": rid, "result": {{"userAgent": "fake-codex"}}}})
+    elif meth == "initialized":
+        continue
+    elif meth == "model/list":
+        send({{"id": rid, "result": {{"data": [{{"id": "gpt-codex-test"}}]}}}})
+    elif meth == "thread/start":
+        send({{"id": rid, "result": {{"thread": {{"id": thread_id}}}}}})
+    elif meth == "thread/resume":
+        thread_id = params.get("threadId") or thread_id
+        send({{"id": rid, "result": {{"thread": {{"id": thread_id}}}}}})
+    elif meth == "turn/start":
+        turns += 1
+        active_turn_id = f"turn-{{turns}}"
+        prompt = params["input"][0]["text"]
+        send({{"id": rid, "result": {{"turn": {{"id": active_turn_id, "status": "inProgress"}}}}}})
+        if "HANG_GRACEFUL" in prompt:
+            ignore_interrupt = False
+            continue
+        if "HANG_STUCK" in prompt:
+            ignore_interrupt = True
+            continue
+        send({{"method": "turn/completed", "params": {{"threadId": thread_id, "turn": {{"id": active_turn_id, "status": "completed", "items": [{{"type": "agentMessage", "phase": "final_answer", "text": f"CODEX_OK({{thread_id}},pid={{os.getpid()}}): {{prompt}}"}}]}}}}}})
+        active_turn_id = None
+    elif meth == "turn/interrupt":
+        send({{"id": rid, "result": {{}}}})
+        if not ignore_interrupt and active_turn_id:
+            tid = active_turn_id
+            active_turn_id = None
+            send({{"method": "turn/completed", "params": {{"threadId": thread_id, "turn": {{"id": tid, "status": "interrupted"}}}}}})
+"""
+
+    async def _run() -> None:
+        # 1. Claude cancel preserves session_id and resumes cleanly
+        fake_claude = _make_script(tmp_path, "fake_claude_hang", hang_claude)
+        cfg_cl = PulseConfig(home_dir=tmp_path / "pulse_cl")
+        cfg_cl.agy.backend = "claude"
+        cfg_cl.agy.binary = str(fake_claude)
+        ws_cl, _, _ = ensure_workspaces(cfg_cl)
+        cl = create_pipe_worker(cfg_cl, lane="main", workspace_dir=ws_cl)
+        await cl.start()
+        try:
+            warm_pid = cl.pid
+            assert await cl.cancel_active_turn() is False
+            assert cl.pid == warm_pid
+
+            t_hang = asyncio.create_task(cl.send_turn("HANG_ME", turn_context=_turn(TrustLevel.TRUSTED)))
+            for _ in range(100):
+                if cl.conversation_id == "claude-keep-777" and cl.active_turn is not None:
+                    break
+                await asyncio.sleep(0.02)
+            assert cl.conversation_id == "claude-keep-777"
+            assert await cl.cancel_active_turn() is True
+            res_cl = await asyncio.wait_for(t_hang, timeout=5.0)
+            assert res_cl.status == "CANCELLED"
+            assert cl.conversation_id == "claude-keep-777"
+
+            res_cl2 = await cl.send_turn("hello again", turn_context=_turn(TrustLevel.TRUSTED))
+            assert res_cl2.status == "SUCCESS"
+            assert res_cl2.response == "CLAUDE_OK(claude-keep-777): hello again"
+        finally:
+            await cl.stop()
+
+        # 2. Codex graceful turn/interrupt keeps warm PID; stuck fallback kills and resumes thread
+        fake_codex = _make_script(tmp_path, "fake_codex_hang", interruptible_codex)
+        cfg_cx = PulseConfig(home_dir=tmp_path / "pulse_cx")
+        cfg_cx.agy.backend = "codex"
+        cfg_cx.agy.binary = str(fake_codex)
+        ws_cx, _, _ = ensure_workspaces(cfg_cx)
+        cx = create_pipe_worker(cfg_cx, lane="main", workspace_dir=ws_cx)
+        assert isinstance(cx, CodexPipeWorker)
+        cx.cancel_grace_seconds = 0.15
+        await cx.start()
+        try:
+            pid_initial = cx.pid
+            assert pid_initial is not None
+            assert cx.conversation_id == "codex-keep-888"
+
+            # 2a. Graceful turn/interrupt -> CANCELLED without restarting app-server
+            t_grace = asyncio.create_task(cx.send_turn("HANG_GRACEFUL", turn_context=_turn(TrustLevel.TRUSTED)))
+            for _ in range(100):
+                if cx._current_turn_id is not None:
+                    break
+                await asyncio.sleep(0.02)
+            assert await cx.cancel_active_turn() is True
+            res_grace = await asyncio.wait_for(t_grace, timeout=5.0)
+            assert res_grace.status == "CANCELLED"
+            assert cx.pid == pid_initial  # Warm process preserved!
+
+            res_after_grace = await cx.send_turn("after interrupt", turn_context=_turn(TrustLevel.TRUSTED))
+            assert res_after_grace.status == "SUCCESS"
+            assert f"pid={pid_initial}" in res_after_grace.response
+
+            # 2b. Stuck turn ignoring turn/interrupt -> falls back to stop(), still CANCELLED, resumes thread
+            t_stuck = asyncio.create_task(cx.send_turn("HANG_STUCK", turn_context=_turn(TrustLevel.TRUSTED)))
+            for _ in range(100):
+                if cx._current_turn_id is not None:
+                    break
+                await asyncio.sleep(0.02)
+            assert await cx.cancel_active_turn() is True
+            res_stuck = await asyncio.wait_for(t_stuck, timeout=5.0)
+            assert res_stuck.status == "CANCELLED"
+            assert cx.conversation_id == "codex-keep-888"
+
+            res_after_stuck = await cx.send_turn("resumed ok", turn_context=_turn(TrustLevel.TRUSTED))
+            assert res_after_stuck.status == "SUCCESS"
+            assert "CODEX_OK(codex-keep-888" in res_after_stuck.response
+        finally:
+            await cx.stop()
+
+    asyncio.run(_run())

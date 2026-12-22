@@ -13,6 +13,7 @@ enum class ConnectionStatus {
 data class TypingIndicatorState(
     val active: Boolean = false,
     val label: String = "",
+    val cancelling: Boolean = false,
 )
 
 data class DaemonQuietHoursState(

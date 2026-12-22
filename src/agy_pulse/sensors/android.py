@@ -40,8 +40,10 @@ PROTOCOL_VERSION = 1
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 ChatCommandHandler = Callable[[str, str, str], Awaitable[str | None]]
+ChatCancelHandler = Callable[[str], Awaitable[dict[str, Any]]]
 ApprovalDecisionHandler = Callable[..., Awaitable[str]]
 PendingApprovalsProvider = Callable[[], list[ApprovalRequest]]
+TypingStateProvider = Callable[[str], tuple[bool, str]]
 DaemonPrefsProvider = Callable[[], dict[str, Any]]
 DaemonPrefsUpdateHandler = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
 
@@ -136,8 +138,10 @@ class AndroidSensor(Sensor):
         socket_path: Path | None = None,
         attachments_dir: Path | None = None,
         on_chat_command: ChatCommandHandler | None = None,
+        on_chat_cancel: ChatCancelHandler | None = None,
         on_approval_decision: ApprovalDecisionHandler | None = None,
         get_pending_approvals: PendingApprovalsProvider | None = None,
+        get_typing_state: TypingStateProvider | None = None,
         get_daemon_prefs: DaemonPrefsProvider | None = None,
         on_daemon_prefs_update: DaemonPrefsUpdateHandler | None = None,
     ) -> None:
@@ -146,8 +150,10 @@ class AndroidSensor(Sensor):
         self.socket_path = socket_path
         self.attachments_dir = attachments_dir
         self.on_chat_command = on_chat_command
+        self.on_chat_cancel = on_chat_cancel
         self.on_approval_decision = on_approval_decision
         self.get_pending_approvals = get_pending_approvals
+        self.get_typing_state = get_typing_state
         self.get_daemon_prefs = get_daemon_prefs
         self.on_daemon_prefs_update = on_daemon_prefs_update
         self._emit: EmitFn | None = None
@@ -570,6 +576,15 @@ class AndroidSensor(Sensor):
             await self._handle_chat_send(sess, msg)
             return
 
+        if mtype == "chat_cancel":
+            task = asyncio.create_task(
+                self._handle_chat_cancel_bg(sess),
+                name=f"android-chat-cancel-{sess.device_id}",
+            )
+            self._client_tasks.add(task)
+            task.add_done_callback(self._client_tasks.discard)
+            return
+
         if mtype == "chat_sync":
             await self._handle_chat_sync(sess, msg)
             return
@@ -824,6 +839,38 @@ class AndroidSensor(Sensor):
         if self._emit is not None:
             await self._emit(ev)
 
+    async def _handle_chat_cancel_bg(self, sess: AndroidDeviceSession) -> None:
+        if self.on_chat_cancel is None:
+            await self.send_typing(False, "", device_id=sess.device_id)
+            return
+        try:
+            res = await self.on_chat_cancel(sess.device_id)
+        except Exception as exc:
+            log.exception("Android chat_cancel failed for %s: %s", sess.device_id, exc)
+            await self.send_typing(False, "", device_id=sess.device_id)
+            await self.publish_chat_message(
+                role="system",
+                source="android_chat",
+                kind="chat.error",
+                title="응답 중지 오류",
+                text=f"⚠️ 응답 중지 중 오류가 발생했습니다: {exc}",
+                device_id=sess.device_id,
+                is_proactive=False,
+            )
+            return
+        if res.get("cancelled"):
+            await self.publish_chat_message(
+                role="system",
+                source="android_chat",
+                kind="chat.cancelled",
+                title="응답 중지됨",
+                text="⏹ 생각 중지를 완료했습니다. 다음 메시지에서 기존 대화를 이어갑니다.",
+                device_id=sess.device_id,
+                is_proactive=False,
+            )
+        else:
+            await self.send_typing(False, "", device_id=sess.device_id)
+
     async def _handle_chat_sync(self, sess: AndroidDeviceSession, msg: dict[str, Any]) -> None:
         after_seq = int(msg.get("after_seq") or 0)
         limit = max(1, min(200, int(msg.get("limit") or 100)))
@@ -845,6 +892,21 @@ class AndroidSensor(Sensor):
             for req in self.get_pending_approvals():
                 try:
                     await sess.ws.send_json(self._approval_to_frame(req))
+                except Exception:
+                    return
+
+        if self.get_typing_state is not None:
+            active, label = self.get_typing_state(sess.device_id)
+            if active:
+                try:
+                    await sess.ws.send_json(
+                        {
+                            "v": PROTOCOL_VERSION,
+                            "type": "chat_typing",
+                            "active": True,
+                            "label": label,
+                        }
+                    )
                 except Exception:
                     return
 

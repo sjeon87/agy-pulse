@@ -77,16 +77,35 @@ class ClaudePipeWorker(BasePipeWorker):
         timeout: float,
         on_step: StepCallback | None,
     ) -> TurnResult:
+        turn_start = time.monotonic()
+        tools_called: list[str] = []
+        last_step_input = self.last_step_input_tokens
+        assistant_texts: list[str] = []
+
+        if self._is_turn_cancelled(turn_context.turn_id):
+            return self._cancelled_result(
+                duration_seconds=time.monotonic() - turn_start,
+                last_step_input=last_step_input,
+                tools_called=tools_called,
+            )
+
         if not self.is_running:
             await self.start(resume_conversation_id=self.conversation_id)
 
-        assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
+        proc = self._proc
+        if proc is None or proc.stdin is None or proc.stdout is None:
+            if self._is_turn_cancelled(turn_context.turn_id):
+                return self._cancelled_result(
+                    duration_seconds=time.monotonic() - turn_start,
+                    last_step_input=last_step_input,
+                    tools_called=tools_called,
+                )
+            raise AgyPipeError(f"[claude/{self.lane}] claude pipe is not running")
 
         self.active_turn = turn_context
         self._watchdog_paused = False
         self._watchdog_pause_started = None
         self._watchdog_paused_total = 0.0
-        turn_start = time.monotonic()
 
         msg = {
             "type": "user",
@@ -98,18 +117,28 @@ class ClaudePipeWorker(BasePipeWorker):
         payload_bytes = (json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8")
 
         try:
-            self._proc.stdin.write(payload_bytes)
-            await self._proc.stdin.drain()
-        except (BrokenPipeError, ConnectionResetError) as exc:
+            proc.stdin.write(payload_bytes)
+            await proc.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError, RuntimeError) as exc:
             await self.stop()
+            if self._is_turn_cancelled(turn_context.turn_id):
+                return self._cancelled_result(
+                    duration_seconds=time.monotonic() - turn_start,
+                    last_step_input=last_step_input,
+                    tools_called=tools_called,
+                )
             raise AgyPipeError(f"[claude/{self.lane}] Pipe write failed: {exc}") from exc
-
-        tools_called: list[str] = []
-        last_step_input = self.last_step_input_tokens
-        assistant_texts: list[str] = []
 
         try:
             while True:
+                if self._is_turn_cancelled(turn_context.turn_id):
+                    await self._wait_proc_exit_on_cancel(proc)
+                    return self._cancelled_result(
+                        duration_seconds=time.monotonic() - turn_start,
+                        last_step_input=last_step_input,
+                        tools_called=tools_called,
+                    )
+
                 remaining = timeout - self._effective_elapsed(turn_start)
                 if remaining <= 0:
                     await self.stop()
@@ -117,14 +146,21 @@ class ClaudePipeWorker(BasePipeWorker):
 
                 poll_slice = min(1.0, remaining) if self._watchdog_paused else min(5.0, remaining)
                 try:
-                    raw_line = await asyncio.wait_for(self._proc.stdout.readline(), timeout=poll_slice)
+                    raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=poll_slice)
                 except asyncio.TimeoutError:
                     continue
 
                 if not raw_line:
-                    rc = await self._proc.wait()
+                    rc = await proc.wait()
                     tail = " | ".join(list(self._stderr_tail)[-5:])
-                    await self.stop()
+                    if self._proc is proc:
+                        await self.stop()
+                    if self._is_turn_cancelled(turn_context.turn_id):
+                        return self._cancelled_result(
+                            duration_seconds=time.monotonic() - turn_start,
+                            last_step_input=last_step_input,
+                            tools_called=tools_called,
+                        )
                     raise AgyPipeError(f"[claude/{self.lane}] claude pipe exited unexpectedly (rc={rc}): {tail}")
 
                 line_str = raw_line.decode("utf-8", errors="replace").strip()
@@ -183,6 +219,13 @@ class ClaudePipeWorker(BasePipeWorker):
                             log.debug("on_step callback error: %s", exc)
 
                 elif ev_type == "result":
+                    if self._is_turn_cancelled(turn_context.turn_id):
+                        await self._wait_proc_exit_on_cancel(proc)
+                        return self._cancelled_result(
+                            duration_seconds=time.monotonic() - turn_start,
+                            last_step_input=last_step_input,
+                            tools_called=tools_called,
+                        )
                     usage_raw = ev.get("usage") or {}
                     in_tok = int(usage_raw.get("input_tokens", 0) or 0)
                     cache_read = int(usage_raw.get("cache_read_input_tokens", 0) or 0)

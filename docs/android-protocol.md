@@ -31,9 +31,10 @@
 | Daemon → Android | `command` | 도구/행동 지시 (`device.status`, `notifications.list`, `notification.reply`, …) |
 | Android → Daemon | `command_result` | `command` 실행 결과 또는 표준 에러 코드 응답 |
 | Android → Daemon | `chat_send` | 사용자 채팅 메시지 / 슬래시 명령 / 첨부파일(base64) 전송 |
+| Android → Daemon | `chat_cancel` | 현재 생각 중/도구 승인 대기 중인 메인 턴 즉시 중지 요청 |
 | Daemon → Android | `chat_ack` | 채팅 메시지 수신 확인 및 서버 시퀀스 번호(`seq`) 반환 |
 | Daemon → Android | `chat_message` | 에이전트 응답·슬래시 명령 출력·프로액티브 알림/브리핑 전달 (`silent: true` 시 앱 채팅 기록만 저장하고 푸시 알림 억제) |
-| Android → Daemon | `chat_sync` | 재연결 시 누락된 채팅 메시지(`after_seq`) 및 대기 중 승인 카드 동기화 요청 |
+| Android → Daemon | `chat_sync` | 재연결 시 누락된 채팅 메시지(`after_seq`), 대기 중 승인 카드, 진행 중인 `chat_typing` 상태 동기화 요청 |
 | Android → Daemon | `chat_prefs` | 프로액티브 알림 수신 여부(`receive_proactive`) 실시간 변경 |
 | Android → Daemon | `daemon_prefs_get` | 데몬의 현재 런타임 설정(Quiet Hours 등) 조회 요청 |
 | Android → Daemon | `daemon_prefs_set` | 데몬의 방해 금지 시간(`quiet_hours`: `enabled`, `start`, `end`, `mode`) 실시간 변경 |
@@ -404,6 +405,18 @@ LLM 트리아지나 메인 파이프를 깨우지 않고 데몬의 최신 기기
 - `SECURE_WINDOW`: 현재 포그라운드 앱 창에 `FLAG_SECURE`가 설정되어 캡쳐 불가
 - `UNSUPPORTED`: 현재 기기 Android SDK 버전에서 미지원 기능
 - `EXECUTION_FAILED`: 실행 중 안드로이드 API 예외 또는 제스처 취소 발생
+
+### 3.6 `chat_cancel` (Android → Daemon)
+
+진행 중인 메인 파이프 턴("생각 중…", 브리핑 생성, 또는 도구 승인 대기)을 즉시 중지합니다. 데몬은 대기 중인 승인 요청을 거절 처리하고 현재 턴을 중단한 뒤 기존 `conversation_id`를 유지한 채 `chat_typing(active: false)` 및 `chat_message(kind: "chat.cancelled")`를 반환합니다. 진행 중인 턴이 없을 때는 유휴 파이프를 재시작하지 않고 `chat_typing(active: false)`만 반환합니다.
+
+```json
+{
+  "v": 1,
+  "type": "chat_cancel",
+  "reason": "user_requested"
+}
+```
 
 ---
 

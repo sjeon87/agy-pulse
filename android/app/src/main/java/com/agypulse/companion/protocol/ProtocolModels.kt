@@ -353,6 +353,12 @@ object ProtocolCodec {
         put("limit", limit)
     }.toString()
 
+    fun encodeChatCancel(reason: String = "user_requested"): String = buildJsonObject {
+        put("v", ProtocolConstants.VERSION)
+        put("type", "chat_cancel")
+        put("reason", reason)
+    }.toString()
+
     fun encodeChatPrefs(receiveProactive: Boolean): String = buildJsonObject {
         put("v", ProtocolConstants.VERSION)
         put("type", "chat_prefs")

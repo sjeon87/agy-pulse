@@ -174,6 +174,7 @@ private fun AgyPulseCompanionRoot(
                     pendingAttachments = pendingAttachments,
                     attachmentError = attachmentError,
                     onSendMessage = vm::sendChatMessage,
+                    onCancelTurn = vm::cancelActiveTurn,
                     onAttachUris = vm::addAttachmentsFromUris,
                     onRemoveAttachment = vm::removeAttachment,
                     onDismissAttachmentError = vm::clearAttachmentError,

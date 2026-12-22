@@ -94,6 +94,7 @@ class PulseBridgeCoordinator(
 
     private var reconnectJob: Job? = null
     private var heartbeatJob: Job? = null
+    private var cancelResetJob: Job? = null
     private var reconnectAttempt: Int = 0
 
     private val _state = MutableStateFlow(BridgeRuntimeState())
@@ -123,6 +124,8 @@ class PulseBridgeCoordinator(
         reconnectJob = null
         heartbeatJob?.cancel()
         heartbeatJob = null
+        cancelResetJob?.cancel()
+        cancelResetJob = null
         handshakeComplete = false
         inFlightEventIds.clear()
         inFlightChatIds.clear()
@@ -147,6 +150,8 @@ class PulseBridgeCoordinator(
         }
         reconnectJob?.cancel()
         heartbeatJob?.cancel()
+        cancelResetJob?.cancel()
+        cancelResetJob = null
         handshakeComplete = false
         inFlightEventIds.clear()
         inFlightChatIds.clear()
@@ -361,6 +366,50 @@ class PulseBridgeCoordinator(
         val ws = activeSocket ?: return
         if (!handshakeComplete) return
         ws.send(ProtocolCodec.encodeChatPrefs(enabled))
+    }
+
+    fun cancelActiveTurn(reason: String = "user_requested"): Boolean {
+        val ws = activeSocket
+        if (ws == null || !handshakeComplete) {
+            cancelResetJob?.cancel()
+            cancelResetJob = null
+            _state.update { it.copy(typing = TypingIndicatorState()) }
+            return false
+        }
+        if (_state.value.typing.cancelling) {
+            return false
+        }
+        val seqAtCancel = typingSeq.incrementAndGet()
+        _state.update {
+            it.copy(
+                typing = TypingIndicatorState(
+                    active = true,
+                    label = "중지 중…",
+                    cancelling = true,
+                ),
+            )
+        }
+        val sent = ws.send(ProtocolCodec.encodeChatCancel(reason))
+        if (!sent) {
+            cancelResetJob?.cancel()
+            cancelResetJob = null
+            _state.update { it.copy(typing = TypingIndicatorState()) }
+            return false
+        }
+        cancelResetJob?.cancel()
+        cancelResetJob = scope.launch {
+            delay(8_000L)
+            if (typingSeq.get() == seqAtCancel) {
+                _state.update { cur ->
+                    if (cur.typing.cancelling) {
+                        cur.copy(typing = TypingIndicatorState())
+                    } else {
+                        cur
+                    }
+                }
+            }
+        }
+        return true
     }
 
     fun requestDaemonPrefs(): Boolean {
@@ -686,12 +735,15 @@ class PulseBridgeCoordinator(
             }
 
             is IncomingServerFrame.ChatTyping -> {
+                cancelResetJob?.cancel()
+                cancelResetJob = null
                 typingSeq.incrementAndGet()
                 _state.update {
                     it.copy(
                         typing = TypingIndicatorState(
                             active = frame.active,
                             label = frame.label.ifBlank { if (frame.active) "생각 중…" else "" },
+                            cancelling = false,
                         ),
                     )
                 }
@@ -878,6 +930,8 @@ class PulseBridgeCoordinator(
         handshakeComplete = false
         heartbeatJob?.cancel()
         heartbeatJob = null
+        cancelResetJob?.cancel()
+        cancelResetJob = null
         inFlightEventIds.clear()
         inFlightChatIds.clear()
         activeSocket = null

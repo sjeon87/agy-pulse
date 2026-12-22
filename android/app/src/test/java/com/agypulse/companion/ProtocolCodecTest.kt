@@ -1,5 +1,6 @@
 package com.agypulse.companion
 
+import com.agypulse.companion.bridge.TypingIndicatorState
 import com.agypulse.companion.protocol.CapabilitySpec
 import com.agypulse.companion.protocol.ChatAttachmentPayload
 import com.agypulse.companion.protocol.DeviceContextSnapshot
@@ -126,6 +127,19 @@ class ProtocolCodecTest {
         assertEquals("chat_sync", syncObj["type"]!!.jsonPrimitive.content)
         assertEquals(12, syncObj["after_seq"]!!.jsonPrimitive.int)
         assertFalse(syncObj["include_proactive"]!!.jsonPrimitive.boolean)
+
+        val cancelRaw = ProtocolCodec.encodeChatCancel()
+        val cancelObj = PulseJson.parseToJsonElement(cancelRaw).jsonObject
+        assertEquals(1, cancelObj["v"]!!.jsonPrimitive.int)
+        assertEquals("chat_cancel", cancelObj["type"]!!.jsonPrimitive.content)
+        assertEquals("user_requested", cancelObj["reason"]!!.jsonPrimitive.content)
+
+        val defaultTyping = TypingIndicatorState()
+        assertFalse(defaultTyping.active)
+        assertFalse(defaultTyping.cancelling)
+        val cancellingTyping = TypingIndicatorState(active = true, label = "중지 중…", cancelling = true)
+        assertTrue(cancellingTyping.active)
+        assertTrue(cancellingTyping.cancelling)
 
         val decRaw = ProtocolCodec.encodeApprovalDecision("apr_9", true, always = true)
         val decObj = PulseJson.parseToJsonElement(decRaw).jsonObject

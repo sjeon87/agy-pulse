@@ -1380,3 +1380,190 @@ def test_android_notification_quick_action_event_policy_and_cli_roundtrip(tmp_pa
             daemon.store.close()
 
     asyncio.run(_run())
+
+
+def test_android_chat_cancel_active_turn_approvals_and_sync_typing_restore(tmp_path: Path, monkeypatch) -> None:
+    import os
+    import stat
+    import sys
+
+    monkeypatch.setenv("TEST_ANDROID_TOKEN", "cancel-secret-token")
+
+    hang_agy = f"""#!{sys.executable}
+import json, sys, time
+
+conv_id = "conv-and-cancel-1"
+args = sys.argv[1:]
+for i, a in enumerate(args):
+    if a == "--conversation" and i + 1 < len(args):
+        conv_id = args[i + 1]
+
+print(json.dumps({{"event": "init", "conversation_id": conv_id}}), flush=True)
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    prompt = msg["message"]["content"]
+    if "HANG_THINKING" in prompt:
+        time.sleep(30)
+        continue
+    print(json.dumps({{
+        "event": "result",
+        "result": {{
+            "conversation_id": conv_id,
+            "status": "SUCCESS",
+            "response": f"AFTER_CANCEL({{conv_id}}): {{prompt.splitlines()[-1]}}",
+            "duration_seconds": 0.02,
+            "num_turns": 1,
+            "usage": {{"input_tokens": 40, "output_tokens": 10, "total_tokens": 50}},
+        }},
+    }}), flush=True)
+"""
+
+    async def _run() -> None:
+        fake_bin = tmp_path / "fake_agy_cancel"
+        fake_bin.write_text(hang_agy, encoding="utf-8")
+        os.chmod(fake_bin, stat.S_IRWXU)
+
+        cfg = PulseConfig(home_dir=tmp_path / "pulse")
+        cfg.telegram.enabled = False
+        cfg.agy.binary = str(fake_bin)
+        cfg.agy.triage_enabled = False
+        cfg.android.enabled = True
+        cfg.android.host = "127.0.0.1"
+        cfg.android.port = 0
+        cfg.android.token_env = "TEST_ANDROID_TOKEN"
+        cfg.android.require_auth = True
+
+        daemon = PulseDaemon(cfg)
+        emitted: list[Event] = []
+
+        async def _capture_emit(ev: Event) -> None:
+            emitted.append(ev)
+
+        await daemon.main_pipe.start()
+        await daemon.android_sensor.start(_capture_emit)
+        try:
+            ws = await connect_websocket(
+                "127.0.0.1",
+                daemon.android_sensor.bound_port,
+                "/ws",
+                headers={"Authorization": "Bearer cancel-secret-token"},
+            )
+            try:
+                await ws.send_json(_hello_payload("s25u-cancel", "Galaxy S25"))
+                ack = await ws.recv_json(timeout=5.0)
+                assert ack["type"] == "hello_ack"
+
+                # 1. Start a hanging Android chat turn
+                await ws.send_json(
+                    {
+                        "v": 1,
+                        "type": "chat_send",
+                        "client_msg_id": "c_hang_1",
+                        "text": "HANG_THINKING",
+                        "timestamp_ms": 1797664000000,
+                    }
+                )
+                send_ack = await ws.recv_json(timeout=5.0)
+                assert send_ack["type"] == "chat_ack" and send_ack["status"] == "accepted"
+                assert len(emitted) == 1
+
+                turn_task = asyncio.create_task(daemon.router.handle_event(emitted[0]))
+                typing_on = await ws.recv_json(timeout=5.0)
+                assert typing_on["type"] == "chat_typing"
+                assert typing_on["active"] is True
+                assert "생각 중" in typing_on["label"]
+
+                # Wait until conversation_id is captured by the pipe
+                for _ in range(100):
+                    if daemon.main_pipe.conversation_id == "conv-and-cancel-1":
+                        break
+                    await asyncio.sleep(0.02)
+                assert daemon.main_pipe.conversation_id == "conv-and-cancel-1"
+
+                # 2. chat_sync during an active thinking turn restores chat_typing(active=True)
+                await ws.send_json({"v": 1, "type": "chat_sync", "after_seq": send_ack["seq"], "include_proactive": True})
+                restored_typing = await ws.recv_json(timeout=5.0)
+                assert restored_typing["type"] == "chat_typing"
+                assert restored_typing["active"] is True
+                assert "생각 중" in restored_typing["label"]
+
+                # 3. Also attach a pending approval to verify chat_cancel rejects it cleanly without typing flicker
+                eval_task = asyncio.create_task(
+                    daemon.hook_server.evaluate_and_approve(
+                        lane="main",
+                        tool_name="run_command",
+                        tool_args={"CommandLine": 'agy-pulse android dismiss --key "k1"'},
+                    )
+                )
+                seen_appr_req = False
+                for _ in range(3):
+                    f = await ws.recv_json(timeout=5.0)
+                    if f["type"] == "approval_request":
+                        seen_appr_req = True
+                    elif f["type"] == "chat_typing" and "승인" in f["label"]:
+                        if seen_appr_req:
+                            break
+                assert seen_appr_req
+
+                # 4. Send chat_cancel over WS -> rejects approval, stops turn, clears typing, sends cancelled notice
+                await ws.send_json({"v": 1, "type": "chat_cancel", "reason": "user_requested"})
+
+                eval_verdict = await asyncio.wait_for(eval_task, timeout=5.0)
+                assert eval_verdict["decision"] == "deny"
+                assert await asyncio.wait_for(turn_task, timeout=5.0) is None
+
+                collected: list[dict] = []
+                deadline = asyncio.get_running_loop().time() + 3.0
+                while asyncio.get_running_loop().time() < deadline:
+                    try:
+                        frame = await ws.recv_json(timeout=0.3)
+                        collected.append(frame)
+                    except asyncio.TimeoutError:
+                        if any(f.get("type") == "chat_message" and f.get("kind") == "chat.cancelled" for f in collected):
+                            break
+
+                assert any(f.get("type") == "approval_resolved" and f.get("approved") is False for f in collected)
+                assert any(f.get("type") == "chat_message" and f.get("kind") == "chat.cancelled" and f.get("title") == "응답 중지됨" for f in collected)
+                assert not any(f.get("type") == "chat_message" and f.get("kind") == "chat.error" for f in collected)
+                typing_frames = [f for f in collected if f.get("type") == "chat_typing"]
+                assert typing_frames and typing_frames[-1]["active"] is False
+                assert not any(f["active"] is True and "생각 중" in f.get("label", "") for f in typing_frames)
+                assert daemon.main_pipe.conversation_id == "conv-and-cancel-1"
+
+                # 5. Next normal message resumes preserved conversation cleanly
+                await ws.send_json(
+                    {
+                        "v": 1,
+                        "type": "chat_send",
+                        "client_msg_id": "c_after_1",
+                        "text": "다시 물어볼게",
+                        "timestamp_ms": 1797664010000,
+                    }
+                )
+                ack2 = await ws.recv_json(timeout=5.0)
+                assert ack2["type"] == "chat_ack" and ack2["status"] == "accepted"
+                reply_out = await daemon.router.handle_event(emitted[-1])
+                assert reply_out == "AFTER_CANCEL(conv-and-cancel-1): 다시 물어볼게"
+
+                # Drain live frames from reply (typing True, typing False, assistant chat_message)
+                reply_frames = [await ws.recv_json(timeout=2.0) for _ in range(3)]
+                assert any(f["type"] == "chat_message" and f["role"] == "assistant" for f in reply_frames)
+                assert any(f["type"] == "chat_typing" and f["active"] is False for f in reply_frames)
+
+                # 6. chat_cancel when idle clears typing without killing warm pipe or emitting cancelled banner
+                warm_pid = daemon.main_pipe.pid
+                assert warm_pid is not None
+                await ws.send_json({"v": 1, "type": "chat_cancel", "reason": "user_requested"})
+                idle_typing = await ws.recv_json(timeout=2.0)
+                assert idle_typing == {"v": 1, "type": "chat_typing", "active": False, "label": ""}
+                assert daemon.main_pipe.pid == warm_pid
+            finally:
+                await ws.close()
+        finally:
+            await daemon.android_sensor.stop()
+            await daemon.main_pipe.stop()
+            daemon.store.close()
+
+    asyncio.run(_run())

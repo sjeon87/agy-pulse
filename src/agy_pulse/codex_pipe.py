@@ -27,6 +27,7 @@ class CodexPipeWorker(BasePipeWorker):
         self._rpc_id: int = 0
         self._thread_ready: bool = False
         self._current_turn_id: str | None = None
+        self.cancel_grace_seconds: float = 2.0
 
     def _next_id(self) -> int:
         self._rpc_id += 1
@@ -47,25 +48,36 @@ class CodexPipeWorker(BasePipeWorker):
         return "workspace-write" if self.sandbox else "danger-full-access"
 
     async def _send_rpc(self, obj: dict[str, Any]) -> None:
-        assert self._proc is not None and self._proc.stdin is not None
+        proc = self._proc
+        if proc is None or proc.stdin is None:
+            raise AgyPipeError(f"[codex/{self.lane}] app-server is not running")
         payload = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
         try:
-            self._proc.stdin.write(payload)
-            await self._proc.stdin.drain()
-        except (BrokenPipeError, ConnectionResetError) as exc:
-            await self.stop()
+            proc.stdin.write(payload)
+            await proc.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError, RuntimeError) as exc:
+            if self._proc is proc:
+                await self.stop()
             raise AgyPipeError(f"[codex/{self.lane}] app-server write failed: {exc}") from exc
 
-    async def _readline_json(self, timeout: float) -> dict[str, Any] | None:
-        assert self._proc is not None and self._proc.stdout is not None
+    async def _readline_json(
+        self,
+        timeout: float,
+        *,
+        proc: asyncio.subprocess.Process | None = None,
+    ) -> dict[str, Any] | None:
+        target = proc or self._proc
+        if target is None or target.stdout is None:
+            raise AgyPipeError(f"[codex/{self.lane}] app-server is not running")
         try:
-            raw = await asyncio.wait_for(self._proc.stdout.readline(), timeout=timeout)
+            raw = await asyncio.wait_for(target.stdout.readline(), timeout=timeout)
         except asyncio.TimeoutError:
             return None
         if not raw:
-            rc = await self._proc.wait()
+            rc = await target.wait()
             tail = " | ".join(list(self._stderr_tail)[-5:])
-            await self.stop()
+            if self._proc is target:
+                await self.stop()
             raise AgyPipeError(f"[codex/{self.lane}] app-server exited unexpectedly (rc={rc}): {tail}")
         line_str = raw.decode("utf-8", errors="replace").strip()
         if not line_str:
@@ -202,7 +214,10 @@ class CodexPipeWorker(BasePipeWorker):
         self._current_turn_id = None
         await super().stop()
 
-    async def cancel_active_turn(self) -> None:
+    async def cancel_active_turn(self) -> bool:
+        if not self.mark_cancel_requested():
+            return False
+        done_ev = self._turn_done_event
         if self.is_running and self.conversation_id and self._current_turn_id:
             try:
                 await self._send_rpc(
@@ -215,7 +230,14 @@ class CodexPipeWorker(BasePipeWorker):
                 )
             except Exception:
                 pass
+            if done_ev is not None:
+                try:
+                    await asyncio.wait_for(done_ev.wait(), timeout=self.cancel_grace_seconds)
+                    return True
+                except asyncio.TimeoutError:
+                    pass
         await self.stop()
+        return True
 
     async def _handle_server_request(
         self,
@@ -340,16 +362,38 @@ class CodexPipeWorker(BasePipeWorker):
         timeout: float,
         on_step: StepCallback | None,
     ) -> TurnResult:
+        turn_start = time.monotonic()
+        tools_called: list[str] = []
+        pending_items: dict[str, dict[str, Any]] = {}
+        final_answer_text: str = ""
+        last_agent_text: str = ""
+        last_step_input = self.last_step_input_tokens
+        last_error: str = ""
+
+        if self._is_turn_cancelled(turn_context.turn_id):
+            return self._cancelled_result(
+                duration_seconds=time.monotonic() - turn_start,
+                last_step_input=last_step_input,
+                tools_called=tools_called,
+            )
+
         if not self.is_running or not self._thread_ready or not self.conversation_id:
             await self.start(resume_conversation_id=self.conversation_id)
 
-        assert self.conversation_id is not None
+        proc = self._proc
+        if proc is None or not self.conversation_id:
+            if self._is_turn_cancelled(turn_context.turn_id):
+                return self._cancelled_result(
+                    duration_seconds=time.monotonic() - turn_start,
+                    last_step_input=last_step_input,
+                    tools_called=tools_called,
+                )
+            raise AgyPipeError(f"[codex/{self.lane}] app-server is not ready")
 
         self.active_turn = turn_context
         self._watchdog_paused = False
         self._watchdog_pause_started = None
         self._watchdog_paused_total = 0.0
-        turn_start = time.monotonic()
 
         turn_params: dict[str, Any] = {
             "threadId": self.conversation_id,
@@ -362,14 +406,16 @@ class CodexPipeWorker(BasePipeWorker):
             turn_params["effort"] = effort
 
         req_id = self._next_id()
-        await self._send_rpc({"jsonrpc": "2.0", "id": req_id, "method": "turn/start", "params": turn_params})
-
-        tools_called: list[str] = []
-        pending_items: dict[str, dict[str, Any]] = {}
-        final_answer_text: str = ""
-        last_agent_text: str = ""
-        last_step_input = self.last_step_input_tokens
-        last_error: str = ""
+        try:
+            await self._send_rpc({"jsonrpc": "2.0", "id": req_id, "method": "turn/start", "params": turn_params})
+        except AgyPipeError:
+            if self._is_turn_cancelled(turn_context.turn_id):
+                return self._cancelled_result(
+                    duration_seconds=time.monotonic() - turn_start,
+                    last_step_input=last_step_input,
+                    tools_called=tools_called,
+                )
+            raise
 
         try:
             while True:
@@ -379,7 +425,16 @@ class CodexPipeWorker(BasePipeWorker):
                     raise AgyPipeError(f"[codex/{self.lane}] Turn timed out after {int(timeout)}s")
 
                 poll_slice = min(1.0, remaining) if self._watchdog_paused else min(5.0, remaining)
-                msg = await self._readline_json(poll_slice)
+                try:
+                    msg = await self._readline_json(poll_slice, proc=proc)
+                except AgyPipeError:
+                    if self._is_turn_cancelled(turn_context.turn_id):
+                        return self._cancelled_result(
+                            duration_seconds=time.monotonic() - turn_start,
+                            last_step_input=last_step_input,
+                            tools_called=tools_called,
+                        )
+                    raise
                 if not msg:
                     continue
 
@@ -401,6 +456,12 @@ class CodexPipeWorker(BasePipeWorker):
 
                 # 2. ServerRequest (e.g. command / fileChange / permissions approval)
                 if method and "id" in msg:
+                    if self._is_turn_cancelled(turn_context.turn_id):
+                        try:
+                            await self._reply_approval(msg.get("id"), method, params, approved=False)
+                        except Exception:
+                            pass
+                        continue
                     await self._handle_server_request(msg, pending_items)
                     continue
 
@@ -471,6 +532,15 @@ class CodexPipeWorker(BasePipeWorker):
 
                 elif method == "turn/completed":
                     turn = params.get("turn") or {}
+                    turn_status = str(turn.get("status") or "completed").lower()
+                    self._current_turn_id = None
+                    if turn_status in ("interrupted", "cancelled", "canceled") or self._is_turn_cancelled(turn_context.turn_id):
+                        self.last_step_input_tokens = last_step_input
+                        return self._cancelled_result(
+                            duration_seconds=time.monotonic() - turn_start,
+                            last_step_input=last_step_input,
+                            tools_called=tools_called,
+                        )
                     # Extract fallback final answer from turn.items if not seen via item/completed
                     if not final_answer_text and isinstance(turn.get("items"), list):
                         for it in turn["items"]:
@@ -481,7 +551,6 @@ class CodexPipeWorker(BasePipeWorker):
                                     if it.get("phase") == "final_answer":
                                         final_answer_text = txt
 
-                    turn_status = str(turn.get("status") or "completed").lower()
                     turn_err = turn.get("error")
                     if isinstance(turn_err, dict):
                         err_msg = str(turn_err.get("message") or turn_err)
@@ -501,7 +570,6 @@ class CodexPipeWorker(BasePipeWorker):
 
                     self.last_step_input_tokens = last_step_input
                     self.turns_in_session += 1
-                    self._current_turn_id = None
 
                     result = TurnResult(
                         conversation_id=self.conversation_id or "",
