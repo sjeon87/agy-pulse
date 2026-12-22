@@ -445,9 +445,15 @@ class PulseDaemon:
             if isinstance(ap, dict):
                 parts_desc = [
                     f"답장 {'ON' if ap.get('reply') else 'OFF'}",
-                    f"삭제 {'ON' if ap.get('dismiss') else 'OFF'}",
-                    f"열기 {'ON' if ap.get('open') else 'OFF'}",
                 ]
+                if "action" in ap:
+                    parts_desc.append(f"빠른액션 {'ON' if ap.get('action') else 'OFF'}")
+                parts_desc.extend(
+                    [
+                        f"삭제 {'ON' if ap.get('dismiss') else 'OFF'}",
+                        f"열기 {'ON' if ap.get('open') else 'OFF'}",
+                    ]
+                )
                 if "screen_read" in ap:
                     parts_desc.append(f"화면읽기 {'ON' if ap.get('screen_read') else 'OFF'}")
                 if "ui_control" in ap:

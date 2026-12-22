@@ -1052,6 +1052,7 @@ class AndroidSensor(Sensor):
             key = str(data.get("key") or "").strip()
             can_reply = bool(data.get("can_reply"))
             actions = [str(a) for a in (data.get("actions") or []) if a]
+            action_items = [it for it in (data.get("action_items") or []) if isinstance(it, dict)]
             messages = data.get("messages") if isinstance(data.get("messages"), list) else []
 
             verb = "알림 제거" if raw_kind == "notification.removed" else "알림"
@@ -1087,7 +1088,20 @@ class AndroidSensor(Sensor):
             if can_reply:
                 reply_lbl = str(data.get("reply_action_title") or "답장")
                 lines.append(f"빠른 답장 가능: 예 ({reply_lbl})")
-            if actions:
+            if action_items:
+                rendered_actions: list[str] = []
+                for it in action_items[:8]:
+                    idx = it.get("index")
+                    lbl = str(it.get("title") or "").strip() or f"액션 #{idx}"
+                    tags: list[str] = []
+                    if it.get("has_remote_input"):
+                        tags.append("입력")
+                    if it.get("requires_auth"):
+                        tags.append("잠금해제 필요")
+                    suffix = f"({', '.join(tags)})" if tags else ""
+                    rendered_actions.append(f"[{idx}] {lbl}{suffix}")
+                lines.append(f"알림 액션: {', '.join(rendered_actions)}")
+            elif actions:
                 lines.append(f"알림 액션: {', '.join(actions[:6])}")
 
             return Event(

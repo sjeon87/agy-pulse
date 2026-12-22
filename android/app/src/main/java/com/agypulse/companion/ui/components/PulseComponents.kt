@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Reply
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Screenshot
 import androidx.compose.material.icons.filled.Security
@@ -230,6 +231,7 @@ fun PulseSectionHeader(
 
 fun actionIconFor(actionName: String): ImageVector = when (actionName) {
     ActionPermissionKeys.REPLY -> Icons.AutoMirrored.Filled.Reply
+    ActionPermissionKeys.ACTION -> Icons.Default.Bolt
     ActionPermissionKeys.DISMISS -> Icons.Default.DeleteSweep
     ActionPermissionKeys.OPEN -> Icons.AutoMirrored.Filled.OpenInNew
     ActionPermissionKeys.SCREEN_READ -> Icons.Default.Screenshot

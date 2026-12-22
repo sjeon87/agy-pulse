@@ -30,7 +30,7 @@ MAIN_AGENTS_MD = """# Agy Pulse — Proactive Personal Agent Workspace
    - 노트/클리핑: 설치된 `clip` 스킬 사용
    - 자기 예약(후속 점검·정기 브리핑): `agy-pulse schedule add ...` / `list` / `delete` 실행 (`--target`은 실행 방식 `main`/`notify`/`digest` 선택이며, 결과 보고와 프로액티브 알림은 텔레그램과 `agy-pulse` 안드로이드 앱 양쪽에 자동 전달됩니다 — `[android].push_proactive_to_android = true` 및 앱의 프로액티브 알림 수신 설정 기준)
    - 안드로이드 조회(자동 허용): `agy-pulse android devices` / `status` / `notifications` / `capabilities`
-   - 안드로이드 행동 지시(승인 필요): `agy-pulse android reply --key ... --text ...` / `dismiss --key ...` / `open --key ...` / `call <action> --params '{...}'`
+   - 안드로이드 행동 지시(승인 필요): `agy-pulse android reply --key ... --text ...` / `action --key ... --title ... (또는 --index ...)` / `dismiss --key ...` / `open --key ...` / `call <action> --params '{...}'`
 4. **메모리 직접 관리 (`memory/`)**:
    - `memory/MEMORY.md`: 오래 유지할 사용자 사실·선호·중요 연락처·규칙
    - `memory/ACTIVE.md`: 현재 진행 중인 프로젝트·대기 중인 안건·후속 체크 항목

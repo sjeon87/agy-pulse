@@ -20,7 +20,7 @@
   - 저배터리 임계치 이하 방전 시 1회 경보 이벤트 전송 (`device.battery`)
 - **양방향 명령/행동 & 화면 상호작용 (`ActionRegistry` + `PulseAccessibilityService`)**
   - 패시브 읽기 도구(`kind = "read"`): `device.status`, `notifications.list`
-  - 알림 쓰기 행동(`kind = "action"`): `notification.reply` (`RemoteInput` 인라인 답장), `notification.dismiss`, `notification.open`
+  - 알림 쓰기 행동(`kind = "action"`): `notification.reply` (`RemoteInput` 인라인 답장), `notification.action` (알림 빠른 액션 버튼 실행), `notification.dismiss`, `notification.open`
   - **화면 캡쳐 · UI 트리 조회 (`screen.read` 보안 스위치 제어)**:
     - `screen.capture`: Android 11+ `AccessibilityService.takeScreenshot()` 기반 화면 캡쳐 (`format`, `quality`, `max_dimension` 리사이즈 + `screen_width/height`, `image_width/height`, `scale_x/y` 반환; CLI에서 `workspace/inbox/screenshots/`에 자동 저장)
     - `ui.tree`: 활성 창 UI 계층·텍스트·`view_id`·좌표(`bounds`/`center`)·상호작용 속성 덤프 (비밀번호 필드 자동 마스킹)

@@ -12,6 +12,9 @@ import android.service.notification.StatusBarNotification
 import com.agypulse.companion.AgyPulseApp
 import com.agypulse.companion.action.ActionResult
 import com.agypulse.companion.action.NotificationController
+import com.agypulse.companion.action.QuickActionCandidate
+import com.agypulse.companion.action.QuickActionMatch
+import com.agypulse.companion.action.QuickActionMatcher
 import com.agypulse.companion.protocol.NotificationExtractor
 import com.agypulse.companion.protocol.NotificationPayload
 import com.agypulse.companion.protocol.PulseJson
@@ -142,6 +145,84 @@ class PulseNotificationListener : NotificationListenerService() {
         }
     }
 
+    internal fun invokeActionInternal(
+        key: String,
+        actionTitle: String?,
+        actionIndex: Int?,
+        text: String?,
+    ): ActionResult {
+        val sbn = findActiveByKey(key)
+            ?: return ActionResult.Failure("NOT_FOUND", "Active notification not found for key: $key")
+
+        val rawActions = sbn.notification.actions
+        if (rawActions.isNullOrEmpty()) {
+            return ActionResult.Failure("NOT_FOUND", "Notification has no quick actions")
+        }
+
+        val candidates = rawActions.mapIndexed { idx, act ->
+            QuickActionCandidate(
+                index = idx,
+                title = act.title?.toString()?.trim().orEmpty(),
+                hasIntent = act.actionIntent != null,
+            )
+        }
+        val matched = when (val res = QuickActionMatcher.resolve(candidates, actionTitle, actionIndex)) {
+            is QuickActionMatch.Error -> return ActionResult.Failure(res.errorCode, res.message)
+            is QuickActionMatch.Matched -> res.candidate
+        }
+
+        val target = rawActions[matched.index]
+        val actionIntent = target.actionIntent
+            ?: return ActionResult.Failure("NOT_FOUND", "Quick action has no executable actionIntent")
+
+        val remoteInputs = target.remoteInputs
+        val needsRemoteInput = !remoteInputs.isNullOrEmpty()
+        val fillInIntent = if (needsRemoteInput) {
+            val inputText = text?.takeIf { it.isNotBlank() }
+                ?: return ActionResult.Failure(
+                    "INVALID_PARAMS",
+                    "Quick action '${matched.title}' requires non-blank 'text' for RemoteInput",
+                )
+            val intent = Intent()
+            val resultsBundle = Bundle()
+            for (ri in remoteInputs) {
+                resultsBundle.putCharSequence(ri.resultKey, inputText)
+            }
+            RemoteInput.addResultsToIntent(remoteInputs, intent, resultsBundle)
+            intent
+        } else {
+            null
+        }
+
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val opts = ActivityOptions.makeBasic()
+                opts.setPendingIntentBackgroundActivityStartMode(
+                    ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED,
+                )
+                actionIntent.send(this, 0, fillInIntent, null, null, null, opts.toBundle())
+            } else if (fillInIntent != null) {
+                actionIntent.send(this, 0, fillInIntent)
+            } else {
+                actionIntent.send()
+            }
+            ActionResult.Success(
+                buildJsonObject {
+                    put("key", key)
+                    put("package_name", sbn.packageName)
+                    put("action_index", matched.index)
+                    put("action_title", matched.title)
+                    put("executed", true)
+                    put("used_remote_input", needsRemoteInput)
+                },
+            )
+        } catch (e: PendingIntent.CanceledException) {
+            ActionResult.Failure("EXECUTION_FAILED", "Quick action PendingIntent was canceled: ${e.message}")
+        } catch (e: Exception) {
+            ActionResult.Failure("EXECUTION_FAILED", e.message ?: "Failed to invoke quick action")
+        }
+    }
+
     internal fun dismissInternal(key: String): ActionResult {
         val sbn = findActiveByKey(key)
             ?: return ActionResult.Failure("NOT_FOUND", "Active notification not found for key: $key")
@@ -232,6 +313,17 @@ class PulseNotificationListener : NotificationListenerService() {
                 val svc = instanceRef.get()
                     ?: return ActionResult.Failure("PERMISSION_DENIED", "Notification listener is not connected")
                 return svc.replyInternal(key, text)
+            }
+
+            override fun invokeNotificationAction(
+                key: String,
+                actionTitle: String?,
+                actionIndex: Int?,
+                text: String?,
+            ): ActionResult {
+                val svc = instanceRef.get()
+                    ?: return ActionResult.Failure("PERMISSION_DENIED", "Notification listener is not connected")
+                return svc.invokeActionInternal(key, actionTitle, actionIndex, text)
             }
 
             override fun dismissNotification(key: String): ActionResult {

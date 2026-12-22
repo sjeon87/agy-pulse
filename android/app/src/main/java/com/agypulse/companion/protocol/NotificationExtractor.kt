@@ -1,6 +1,7 @@
 package com.agypulse.companion.protocol
 
 import android.app.Notification
+import android.os.Build
 import android.service.notification.StatusBarNotification
 import androidx.core.app.NotificationCompat
 import java.security.MessageDigest
@@ -41,14 +42,37 @@ object NotificationExtractor {
         }
 
         val actionTitles = mutableListOf<String>()
+        val actionItems = mutableListOf<NotificationActionItem>()
         var canReply = false
         var replyTitle = ""
-        notif.actions?.forEach { action ->
+        notif.actions?.forEachIndexed { idx, action ->
             val label = action.title?.toString()?.trim().orEmpty()
+            val hasRemoteInput = !action.remoteInputs.isNullOrEmpty()
             if (label.isNotEmpty()) {
                 actionTitles.add(label)
             }
-            if (!canReply && !action.remoteInputs.isNullOrEmpty() && action.actionIntent != null) {
+            if (action.actionIntent != null && actionItems.size < 8) {
+                val requiresAuth = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    action.isAuthenticationRequired
+                } else {
+                    false
+                }
+                val semantic = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    semanticActionName(action.semanticAction)
+                } else {
+                    ""
+                }
+                actionItems.add(
+                    NotificationActionItem(
+                        index = idx,
+                        title = label.ifBlank { if (hasRemoteInput) "답장" else "액션 #$idx" },
+                        hasRemoteInput = hasRemoteInput,
+                        requiresAuth = requiresAuth,
+                        semanticAction = semantic,
+                    ),
+                )
+            }
+            if (!canReply && hasRemoteInput && action.actionIntent != null) {
                 canReply = true
                 replyTitle = label.ifBlank { "답장" }
             }
@@ -75,7 +99,22 @@ object NotificationExtractor {
             canReply = canReply,
             replyActionTitle = replyTitle,
             actions = actionTitles.take(8),
+            actionItems = actionItems,
         )
+    }
+
+    private fun semanticActionName(code: Int): String = when (code) {
+        Notification.Action.SEMANTIC_ACTION_REPLY -> "reply"
+        Notification.Action.SEMANTIC_ACTION_MARK_AS_READ -> "mark_as_read"
+        Notification.Action.SEMANTIC_ACTION_MARK_AS_UNREAD -> "mark_as_unread"
+        Notification.Action.SEMANTIC_ACTION_DELETE -> "delete"
+        Notification.Action.SEMANTIC_ACTION_ARCHIVE -> "archive"
+        Notification.Action.SEMANTIC_ACTION_MUTE -> "mute"
+        Notification.Action.SEMANTIC_ACTION_UNMUTE -> "unmute"
+        Notification.Action.SEMANTIC_ACTION_THUMBS_UP -> "thumbs_up"
+        Notification.Action.SEMANTIC_ACTION_THUMBS_DOWN -> "thumbs_down"
+        Notification.Action.SEMANTIC_ACTION_CALL -> "call"
+        else -> ""
     }
 
     /**

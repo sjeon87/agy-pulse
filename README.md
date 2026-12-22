@@ -154,6 +154,7 @@ uv run agy-pulse android capabilities
 uv run agy-pulse android status
 uv run agy-pulse android notifications
 uv run agy-pulse android reply --key "<notification_key>" --text "On my way!"
+uv run agy-pulse android action --key "<notification_key>" --title "Mark as read"
 uv run agy-pulse android dismiss --key "<notification_key>"
 uv run agy-pulse android call <future.action> --params '{"arg":"val"}'
 ```

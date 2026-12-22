@@ -48,6 +48,7 @@ class DeviceStatusAction : ActionHandler {
                 "action_policies",
                 buildJsonObject {
                     put("reply", s.isGlobalActionAllowed(ActionPermissionKeys.REPLY))
+                    put("action", s.isGlobalActionAllowed(ActionPermissionKeys.ACTION))
                     put("dismiss", s.isGlobalActionAllowed(ActionPermissionKeys.DISMISS))
                     put("open", s.isGlobalActionAllowed(ActionPermissionKeys.OPEN))
                     put("screen_read", s.isGlobalActionAllowed(ActionPermissionKeys.SCREEN_READ))

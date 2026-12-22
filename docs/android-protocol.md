@@ -87,6 +87,17 @@
       }
     },
     {
+      "name": "notification.action",
+      "kind": "action",
+      "description": "Invoke a quick action button on an active notification by action_title or action_index",
+      "params_schema": {
+        "key": "string",
+        "action_title": "string?",
+        "action_index": "int?",
+        "text": "string?"
+      }
+    },
+    {
       "name": "notification.dismiss",
       "kind": "action",
       "description": "Dismiss a clearable notification by key",
@@ -291,7 +302,23 @@
     "is_group_summary": false,
     "can_reply": true,
     "reply_action_title": "답장",
-    "actions": ["답장", "읽음 표시"]
+    "actions": ["답장", "읽음 표시"],
+    "action_items": [
+      {
+        "index": 0,
+        "title": "답장",
+        "has_remote_input": true,
+        "requires_auth": false,
+        "semantic_action": "reply"
+      },
+      {
+        "index": 1,
+        "title": "읽음 표시",
+        "has_remote_input": false,
+        "requires_auth": false,
+        "semantic_action": "mark_as_read"
+      }
+    ]
   }
 }
 ```
@@ -387,10 +414,10 @@ LLM 트리아지나 메인 파이프를 깨우지 않고 데몬의 최신 기기
 3. **데몬 측 `PreToolUse` 정책 게이트**:
    - 패시브 조회(`agy-pulse android devices|status|notifications|capabilities`): 항상 자동 허용
    - 화면 캡쳐·UI 트리 조회(`agy-pulse android call screen.capture`, `agy-pulse android call ui.tree`): 신뢰 턴(`hybrid`/`autonomous`, `allow_trusted_android_reads = true`)에서는 자동 허용(`--out`은 워크스페이스 내부 경로만 자동 허용), 비신뢰 알림·이메일·웹훅 턴에서는 **승인 필수**
-   - 쓰기/조작 명령(`reply`, `dismiss`, `open`, `ui.tap`, `ui.swipe`, `ui.input_text`, `device.key`, `app.launch` 등): 하이브리드 정책에 따라 **텔레그램/앱 인라인 승인(`✅ 승인` / `❌ 거절`)** 필수, `/stop` 킬 스위치 활성 시 즉시 차단
-   - 선택적 자동 허용: `[policy]`에서 `allow_android_actions = ["dismiss"]`(신뢰 턴) 또는 `allow_untrusted_android_actions = ["dismiss"]`(비신뢰 알림 턴 포함)를 지정하면, 따옴표 안전 셸 파서로 알림 키의 `|` 문자를 안전하게 검증한 뒤 승인 카드 없이 실행할 수 있습니다. (폰 측 전역/앱별 보안 스위치가 2차 방어선으로 계속 작동합니다.)
+   - 쓰기/조작 명령(`reply`, `action`, `dismiss`, `open`, `ui.tap`, `ui.swipe`, `ui.input_text`, `device.key`, `app.launch` 등): 하이브리드 정책에 따라 **텔레그램/앱 인라인 승인(`✅ 승인` / `❌ 거절`)** 필수, `/stop` 킬 스위치 활성 시 즉시 차단
+   - 선택적 자동 허용: `[policy]`에서 `allow_android_actions = ["dismiss", "action"]`(신뢰 턴) 또는 `allow_untrusted_android_actions = ["dismiss"]`(비신뢰 알림 턴 포함)를 지정하면, 따옴표 안전 셸 파서로 알림 키의 `|` 문자를 안전하게 검증한 뒤 승인 카드 없이 실행할 수 있습니다. (폰 측 전역/앱별 보안 스위치가 2차 방어선으로 계속 작동합니다.)
 4. **기기 측 안전 스위치 (전역 + 앱별 예외 + 분할화면 차단)**:
-   - 알림 행동(`notification.reply`, `notification.dismiss`, `notification.open`)과 접근성 기반 **화면 읽기(`screen.read`: `screen.capture`, `ui.tree`)**, **화면 조작(`ui.control`: `ui.tap`, `ui.swipe`, `ui.input_text`, `device.key`, `app.launch`)** 5종을 기본 OFF 상태로 독립 제어합니다.
+   - 알림 행동(`notification.reply`, `notification.action`, `notification.dismiss`, `notification.open`)과 접근성 기반 **화면 읽기(`screen.read`: `screen.capture`, `ui.tree`)**, **화면 조작(`ui.control`: `ui.tap`, `ui.swipe`, `ui.input_text`, `device.key`, `app.launch`)** 6종을 기본 OFF 상태로 독립 제어합니다.
    - 앱 권한 탭에서 금융/비밀번호 앱에 개별 **차단(`DENY`)**을 걸면, 해당 앱이 포그라운드 또는 분할화면에 떠 있는 동안 화면 캡쳐·UI 트리·제스처 실행이 기기 측에서 즉시 `ACTION_DISABLED`로 차단됩니다.
    - `ui.tree`는 `isPassword = true` 입력 필드의 텍스트를 자동으로 `••••`로 마스킹합니다.
 

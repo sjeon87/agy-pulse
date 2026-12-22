@@ -22,6 +22,12 @@ interface NotificationController {
     fun listActiveNotifications(packageFilter: String?, includeOngoing: Boolean): List<NotificationPayload>
     fun resolvePackageForKey(key: String): String?
     fun replyToNotification(key: String, text: String): ActionResult
+    fun invokeNotificationAction(
+        key: String,
+        actionTitle: String?,
+        actionIndex: Int?,
+        text: String?,
+    ): ActionResult
     fun dismissNotification(key: String): ActionResult
     fun openNotification(key: String): ActionResult
 }
@@ -151,6 +157,7 @@ class ActionRegistry(handlers: List<ActionHandler>) {
                 DeviceStatusAction(),
                 NotificationsListAction(),
                 NotificationReplyAction(),
+                NotificationInvokeAction(),
                 NotificationDismissAction(),
                 NotificationOpenAction(),
                 ScreenCaptureAction(),

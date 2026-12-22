@@ -255,6 +255,7 @@ _GENERIC_TURN_SUMMARIES: frozenset[str] = frozenset(
 
 _ANDROID_ACTION_HINTS: dict[str, str] = {
     "notification.reply": "안드로이드 알림에 답장 전송",
+    "notification.action": "안드로이드 알림 빠른 액션 실행",
     "notification.dismiss": "안드로이드 알림 닫기",
     "notification.open": "안드로이드 알림 열기",
     "screen.capture": "안드로이드 화면 캡쳐",
@@ -476,6 +477,7 @@ def build_approval_request_reason(
 
 _ANDROID_SUBCMD_TO_CANON: dict[str, str] = {
     "reply": "notification.reply",
+    "action": "notification.action",
     "dismiss": "notification.dismiss",
     "open": "notification.open",
 }

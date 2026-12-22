@@ -1221,3 +1221,162 @@ def test_android_daemon_prefs_sync_broadcast_and_silent_chat_replay(tmp_path: Pa
             daemon.store.close()
 
     asyncio.run(_run())
+
+
+def test_android_notification_quick_action_event_policy_and_cli_roundtrip(tmp_path: Path, monkeypatch) -> None:
+    from agy_pulse.cli import main as cli_main
+    from agy_pulse.config import PolicyConfig
+    from agy_pulse.policy import PolicyEngine, build_approval_request_reason
+
+    monkeypatch.setenv("TEST_ANDROID_TOKEN", "qa-secret-token")
+
+    # 1. Policy engine recognizes `agy-pulse android action` & `call notification.action`
+    home = tmp_path / "policy_home"
+    ws_dir = home / "workspace"
+    (ws_dir / "memory").mkdir(parents=True)
+    trusted = ActiveTurnContext(lane="main", turn_id="t1", source="telegram", kind="telegram.message", trust=TrustLevel.TRUSTED, summary="읽음 처리해줘")
+    untrusted = ActiveTurnContext(lane="main", turn_id="t2", source="android", kind="android.notification.posted", trust=TrustLevel.UNTRUSTED, summary="카카오톡 알림")
+
+    default_engine = PolicyEngine(PolicyConfig(mode="hybrid"), home_dir=home, workspace_dir=ws_dir)
+    cmd_action = 'agy-pulse android action --key "0|com.kakao.talk|12|null|100" --title "읽음 표시"'
+    assert default_engine.evaluate(lane="main", tool_name="run_command", tool_args={"CommandLine": cmd_action}, turn=trusted, kill_switch=False).action == "ask"
+    assert default_engine.evaluate(lane="main", tool_name="run_command", tool_args={"CommandLine": cmd_action}, turn=untrusted, kill_switch=False).action == "ask"
+
+    rule_spec = default_engine.derive_allowlist_rule(
+        tool_name="run_command",
+        tool_args={"CommandLine": cmd_action},
+        trust=TrustLevel.TRUSTED,
+    )
+    assert rule_spec is not None
+    assert rule_spec.rule_type == "android_action"
+    assert rule_spec.pattern == "notification.action"
+    assert rule_spec.label == "안드로이드 notification.action"
+
+    # Request reason fallback hint
+    hint = build_approval_request_reason(tool_name="run_command", tool_args={"CommandLine": cmd_action}, turn=None)
+    assert hint == "안드로이드 알림 빠른 액션 실행"
+
+    # Configured allow_android_actions = ["action"] auto-approves trusted turns only
+    allow_engine = PolicyEngine(
+        PolicyConfig(mode="hybrid", allow_android_actions=["action"]),
+        home_dir=home,
+        workspace_dir=ws_dir,
+    )
+    assert allow_engine.evaluate(lane="main", tool_name="run_command", tool_args={"CommandLine": cmd_action}, turn=trusted, kill_switch=False).action == "auto_approve"
+    assert allow_engine.evaluate(lane="main", tool_name="run_command", tool_args={"CommandLine": cmd_action}, turn=untrusted, kill_switch=False).action == "ask"
+
+    # 2. Live WebSocket + CLI `agy-pulse android action` round-trip and action_items rendering
+    async def _run() -> None:
+        cfg = PulseConfig(home_dir=tmp_path / "pulse")
+        cfg.telegram.enabled = False
+        cfg.android.enabled = True
+        cfg.android.host = "127.0.0.1"
+        cfg.android.port = 0
+        cfg.android.token_env = "TEST_ANDROID_TOKEN"
+        cfg.android.require_auth = True
+
+        daemon = PulseDaemon(cfg)
+        emitted: list[Event] = []
+
+        async def _capture_emit(ev: Event) -> None:
+            emitted.append(ev)
+
+        await daemon.android_sensor.start(_capture_emit)
+        try:
+            ws = await connect_websocket(
+                "127.0.0.1",
+                daemon.android_sensor.bound_port,
+                "/ws",
+                headers={"Authorization": "Bearer qa-secret-token"},
+            )
+            try:
+                await ws.send_json(_hello_payload("s25u-qa", "Galaxy S25"))
+                ack = await ws.recv_json(timeout=5.0)
+                assert ack["type"] == "hello_ack"
+
+                # Send notification event with structured action_items
+                await ws.send_json(
+                    {
+                        "v": 1,
+                        "type": "event",
+                        "event_id": "evt_qa_1",
+                        "device_id": "s25u-qa",
+                        "kind": "notification.posted",
+                        "dedupe_key": "notif:com.kakao.talk:qa1",
+                        "priority": "normal",
+                        "data": {
+                            "key": "0|com.kakao.talk|12|null|100",
+                            "package_name": "com.kakao.talk",
+                            "app_name": "카카오톡",
+                            "title": "홍길동",
+                            "text": "확인 부탁해요",
+                            "can_reply": True,
+                            "actions": ["답장", "읽음 표시"],
+                            "action_items": [
+                                {"index": 0, "title": "답장", "has_remote_input": True, "requires_auth": False, "semantic_action": "reply"},
+                                {"index": 1, "title": "읽음 표시", "has_remote_input": False, "requires_auth": False, "semantic_action": "mark_as_read"},
+                            ],
+                        },
+                    }
+                )
+                ev_ack = await ws.recv_json(timeout=5.0)
+                assert ev_ack["type"] == "event_ack" and ev_ack["status"] == "accepted"
+                assert len(emitted) == 1
+                assert "[0] 답장(입력), [1] 읽음 표시" in emitted[0].body
+
+                # Invoke `agy-pulse android action` in a worker thread while fake device answers command
+                received_cmds: list[dict] = []
+
+                async def _device_responder() -> None:
+                    cmd = await ws.recv_json(timeout=5.0)
+                    received_cmds.append(cmd)
+                    assert cmd["type"] == "command"
+                    assert cmd["action"] == "notification.action"
+                    assert cmd["params"] == {
+                        "key": "0|com.kakao.talk|12|null|100",
+                        "action_title": "읽음 표시",
+                        "action_index": 1,
+                    }
+                    await ws.send_json(
+                        {
+                            "v": 1,
+                            "type": "command_result",
+                            "command_id": cmd["command_id"],
+                            "ok": True,
+                            "data": {"executed": True, "action_index": 1, "action_title": "읽음 표시"},
+                        }
+                    )
+
+                resp_task = asyncio.create_task(_device_responder())
+                rc = await asyncio.to_thread(
+                    cli_main,
+                    [
+                        "--home",
+                        str(cfg.home_dir),
+                        "android",
+                        "action",
+                        "--key",
+                        "0|com.kakao.talk|12|null|100",
+                        "--title",
+                        "읽음 표시",
+                        "--index",
+                        "1",
+                    ],
+                )
+                await resp_task
+                assert rc == 0
+                assert len(received_cmds) == 1
+
+                # Missing both --title and --index returns exit code 2 without hitting device
+                rc_bad = await asyncio.to_thread(
+                    cli_main,
+                    ["--home", str(cfg.home_dir), "android", "action", "--key", "0|com.kakao.talk|12|null|100"],
+                )
+                assert rc_bad == 2
+            finally:
+                await ws.close()
+        finally:
+            await daemon.android_sensor.stop()
+            daemon.store.close()
+
+    asyncio.run(_run())

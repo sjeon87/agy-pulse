@@ -165,6 +165,7 @@ uv run agy-pulse webhook-test github --body '{"action":"opened","title":"PR #12"
    uv run agy-pulse android status
    uv run agy-pulse android notifications
    uv run agy-pulse android reply --key "<notification_key>" --text "확인했습니다!"
+   uv run agy-pulse android action --key "<notification_key>" --title "읽음 표시"
    uv run agy-pulse android dismiss --key "<notification_key>"
    uv run agy-pulse android call <future.action> --params '{"arg":"val"}'
    ```

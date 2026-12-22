@@ -33,7 +33,10 @@ import org.junit.Test
 class ActionRegistryTest {
 
     private class FakeNotifications(var connected: Boolean = true) : NotificationController {
+        data class QuickActionCall(val key: String, val title: String?, val index: Int?, val text: String?)
+
         val replied = mutableListOf<Pair<String, String>>()
+        val quickActions = mutableListOf<QuickActionCall>()
         val dismissed = mutableListOf<String>()
         val opened = mutableListOf<String>()
 
@@ -78,6 +81,23 @@ class ActionRegistryTest {
             if (key !in activeByKey) return ActionResult.Failure("NOT_FOUND", "missing")
             replied.add(key to text)
             return ActionResult.Success(buildJsonObject { put("replied", true) })
+        }
+
+        override fun invokeNotificationAction(
+            key: String,
+            actionTitle: String?,
+            actionIndex: Int?,
+            text: String?,
+        ): ActionResult {
+            if (key !in activeByKey) return ActionResult.Failure("NOT_FOUND", "missing")
+            quickActions.add(QuickActionCall(key, actionTitle, actionIndex, text))
+            return ActionResult.Success(
+                buildJsonObject {
+                    put("executed", true)
+                    put("action_title", actionTitle.orEmpty())
+                    if (actionIndex != null) put("action_index", actionIndex)
+                },
+            )
         }
 
         override fun dismissNotification(key: String): ActionResult {
@@ -289,6 +309,7 @@ class ActionRegistryTest {
         assertEquals(73, obj["battery_pct"]!!.jsonPrimitive.int)
         val ap = obj["action_policies"]!!.jsonObject
         assertFalse(ap["reply"]!!.jsonPrimitive.boolean)
+        assertFalse(ap["action"]!!.jsonPrimitive.boolean)
         assertFalse(ap["dismiss"]!!.jsonPrimitive.boolean)
         assertFalse(ap["open"]!!.jsonPrimitive.boolean)
         val nf = obj["notification_filter"]!!.jsonObject
@@ -651,5 +672,119 @@ class ActionRegistryTest {
             ctx,
         )
         assertEquals("ACTION_DISABLED", (launchDenied as ActionResult.Failure).errorCode)
+    }
+
+    @Test
+    fun notificationQuickActionEnforcesGlobalPerAppPolicyAndValidation() = runTest {
+        val registry = ActionRegistry.defaultRegistry()
+
+        // Default OFF blocks notification.action
+        val defaultSettings = BridgeSettings(deviceId = "s25u-test")
+        val (defaultCtx, _) = makeContext(defaultSettings)
+        val blocked = registry.dispatch(
+            IncomingCommand(
+                "qa1",
+                ActionPermissionKeys.ACTION,
+                buildJsonObject {
+                    put("key", "k_kakao")
+                    put("action_title", "읽음 표시")
+                },
+                5000,
+            ),
+            defaultCtx,
+        )
+        assertEquals("ACTION_DISABLED", (blocked as ActionResult.Failure).errorCode)
+
+        // Global ON + Toss DENY -> KakaoTalk allowed by title/index, Toss blocked, missing selector -> INVALID_PARAMS
+        val settings = BridgeSettings(deviceId = "s25u-test")
+            .withGlobalAction(ActionPermissionKeys.ACTION, true)
+            .withPerAppAction("viva.republica.toss", ActionPermissionKeys.ACTION, ActionPolicyMode.DENY)
+        val (ctx, fakeNotifs) = makeContext(settings)
+
+        val okTitle = registry.dispatch(
+            IncomingCommand(
+                "qa2",
+                ActionPermissionKeys.ACTION,
+                buildJsonObject {
+                    put("key", "k_kakao")
+                    put("action_title", "읽음 표시")
+                },
+                5000,
+            ),
+            ctx,
+        )
+        assertTrue(okTitle is ActionResult.Success)
+        assertEquals("읽음 표시", fakeNotifs.quickActions.last().title)
+
+        val okIndexWithText = registry.dispatch(
+            IncomingCommand(
+                "qa3",
+                ActionPermissionKeys.ACTION,
+                buildJsonObject {
+                    put("key", "k_slack")
+                    put("action_index", 0)
+                    put("text", "확인했어요")
+                },
+                5000,
+            ),
+            ctx,
+        )
+        assertTrue(okIndexWithText is ActionResult.Success)
+        assertEquals(0, fakeNotifs.quickActions.last().index)
+        assertEquals("확인했어요", fakeNotifs.quickActions.last().text)
+
+        val tossDenied = registry.dispatch(
+            IncomingCommand(
+                "qa4",
+                ActionPermissionKeys.ACTION,
+                buildJsonObject {
+                    put("key", "k_bank")
+                    put("action_title", "확인")
+                },
+                5000,
+            ),
+            ctx,
+        )
+        assertEquals("ACTION_DISABLED", (tossDenied as ActionResult.Failure).errorCode)
+
+        val missingSelector = registry.dispatch(
+            IncomingCommand(
+                "qa5",
+                ActionPermissionKeys.ACTION,
+                buildJsonObject { put("key", "k_kakao") },
+                5000,
+            ),
+            ctx,
+        )
+        assertEquals("INVALID_PARAMS", (missingSelector as ActionResult.Failure).errorCode)
+
+        // Global OFF + per-app ALLOW for KakaoTalk only
+        val perAppOnly = BridgeSettings(deviceId = "s25u-test")
+            .withGlobalAction(ActionPermissionKeys.ACTION, false)
+            .withPerAppAction("com.kakao.talk", ActionPermissionKeys.ACTION, ActionPolicyMode.ALLOW)
+        val (perAppCtx, _) = makeContext(perAppOnly)
+        assertTrue(
+            registry.dispatch(
+                IncomingCommand(
+                    "qa6",
+                    ActionPermissionKeys.ACTION,
+                    buildJsonObject { put("key", "k_kakao"); put("title", "읽음 표시") },
+                    5000,
+                ),
+                perAppCtx,
+            ) is ActionResult.Success,
+        )
+        assertEquals(
+            "ACTION_DISABLED",
+            (registry.dispatch(
+                IncomingCommand(
+                    "qa7",
+                    ActionPermissionKeys.ACTION,
+                    buildJsonObject { put("key", "k_slack"); put("title", "읽음 표시") },
+                    5000,
+                ),
+                perAppCtx,
+            ) as ActionResult.Failure).errorCode,
+        )
     }
 }

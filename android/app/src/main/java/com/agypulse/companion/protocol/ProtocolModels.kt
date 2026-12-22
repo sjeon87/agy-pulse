@@ -57,6 +57,15 @@ data class NotificationMessageItem(
 )
 
 @Serializable
+data class NotificationActionItem(
+    val index: Int,
+    val title: String,
+    @SerialName("has_remote_input") val hasRemoteInput: Boolean = false,
+    @SerialName("requires_auth") val requiresAuth: Boolean = false,
+    @SerialName("semantic_action") val semanticAction: String = "",
+)
+
+@Serializable
 data class NotificationPayload(
     val key: String,
     @SerialName("package_name") val packageName: String,
@@ -76,6 +85,7 @@ data class NotificationPayload(
     @SerialName("can_reply") val canReply: Boolean = false,
     @SerialName("reply_action_title") val replyActionTitle: String = "",
     val actions: List<String> = emptyList(),
+    @SerialName("action_items") val actionItems: List<NotificationActionItem> = emptyList(),
 )
 
 @Serializable

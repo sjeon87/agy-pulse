@@ -394,6 +394,18 @@ def _cmd_android(cfg: PulseConfig, args: argparse.Namespace) -> int:
         elif sub == "reply":
             action = "notification.reply"
             params = {"key": args.key, "text": args.text}
+        elif sub == "action":
+            action = "notification.action"
+            if not (args.title or "").strip() and args.index is None:
+                print("Error: --title 또는 --index 중 하나를 지정하세요.", file=sys.stderr)
+                return 2
+            params = {"key": args.key}
+            if (args.title or "").strip():
+                params["action_title"] = args.title.strip()
+            if args.index is not None:
+                params["action_index"] = args.index
+            if (args.text or "").strip():
+                params["text"] = args.text
         elif sub == "dismiss":
             action = "notification.dismiss"
             params = {"key": args.key}
@@ -569,6 +581,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_and_rep.add_argument("--device", default="", help="Target device ID or name")
     p_and_rep.add_argument("--timeout", type=float, default=None)
     p_and_rep.add_argument("--json", dest="as_json", action="store_true", help="Output raw JSON")
+
+    p_and_act = and_sub.add_parser("action", help="Invoke a notification quick action button (requires approval)")
+    p_and_act.add_argument("--key", required=True, help="Android notification key")
+    p_and_act.add_argument("--title", default="", help="Quick action button label (e.g. '읽음 표시', '보관', '삭제')")
+    p_and_act.add_argument("--index", type=int, default=None, help="Quick action 0-based index from action_items")
+    p_and_act.add_argument("--text", default="", help="Optional RemoteInput text if the action accepts inline input")
+    p_and_act.add_argument("--device", default="", help="Target device ID or name")
+    p_and_act.add_argument("--timeout", type=float, default=None)
+    p_and_act.add_argument("--json", dest="as_json", action="store_true", help="Output raw JSON")
 
     p_and_dis = and_sub.add_parser("dismiss", help="Dismiss a clearable notification (requires approval)")
     p_and_dis.add_argument("--key", required=True, help="Android notification key")
