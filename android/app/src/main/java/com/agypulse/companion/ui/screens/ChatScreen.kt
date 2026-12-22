@@ -82,9 +82,13 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.onPreInterceptKeyBeforeSoftKeyboard
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
@@ -190,6 +194,32 @@ fun ChatScreen(
     val sendWithScroll: (String) -> Unit = { text ->
         sendScrollSignal += 1
         onSendMessage(text)
+    }
+
+    val currentPendingAttachments by rememberUpdatedState(pendingAttachments)
+    val currentSendWithScroll by rememberUpdatedState(sendWithScroll)
+    val canSend = draft.isNotBlank() || pendingAttachments.isNotEmpty()
+    val submitDraft: () -> Unit = {
+        val toSend = draft
+        if (toSend.isNotBlank() || currentPendingAttachments.isNotEmpty()) {
+            draft = ""
+            showCommands = false
+            currentSendWithScroll(toSend)
+        }
+    }
+    val ctrlEnterTracker = remember { CtrlEnterSendTracker() }
+    val handleComposerKeyEvent: (KeyEvent) -> Boolean = remember(ctrlEnterTracker) {
+        { event ->
+            val canSendNow = draft.isNotBlank() || currentPendingAttachments.isNotEmpty()
+            when (ctrlEnterTracker.onComposeKeyEvent(event, canSend = canSendNow)) {
+                ComposerKeyAction.SEND_AND_CONSUME -> {
+                    submitDraft()
+                    true
+                }
+                ComposerKeyAction.CONSUME -> true
+                ComposerKeyAction.NONE -> false
+            }
+        }
     }
 
     val docPicker = rememberLauncherForActivityResult(
@@ -392,13 +422,16 @@ fun ChatScreen(
                             textStyle = MaterialTheme.typography.bodyMedium.copy(color = c.textPrimary),
                             cursorBrush = SolidColor(c.accent),
                             maxLines = 5,
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onFocusChanged { if (!it.isFocused) ctrlEnterTracker.reset() }
+                                .onPreInterceptKeyBeforeSoftKeyboard(handleComposerKeyEvent)
+                                .onPreviewKeyEvent(handleComposerKeyEvent),
                         )
                     }
 
                     Spacer(Modifier.width(4.dp))
 
-                    val canSend = draft.isNotBlank() || pendingAttachments.isNotEmpty()
                     Box(
                         modifier = Modifier
                             .size(40.dp)
@@ -410,12 +443,7 @@ fun ChatScreen(
                                     SolidColor(c.surfaceElevated)
                                 },
                             )
-                            .clickable(enabled = canSend) {
-                                val toSend = draft
-                                draft = ""
-                                showCommands = false
-                                sendWithScroll(toSend)
-                            },
+                            .clickable(enabled = canSend) { submitDraft() },
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
