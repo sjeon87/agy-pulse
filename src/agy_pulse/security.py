@@ -67,22 +67,24 @@ def has_shell_metacharacters(command: str) -> bool:
     return bool(_SHELL_META_RE.search(command))
 
 
-_UNQUOTED_UNSAFE_CHARS: frozenset[str] = frozenset(";|&<>`$(){}\r\n")
+_UNQUOTED_UNSAFE_CHARS: frozenset[str] = frozenset(";|&<>`$(){}#\r\n")
 
 
 def parse_safe_single_command(command: str) -> list[str] | None:
     """Parse a single POSIX shell command with strict injection guards.
 
     Returns argv tokens only when the command contains:
-    - no newlines/carriage returns anywhere,
-    - no unquoted shell control/expansion operators (;, |, &, <, >, `, $, (, ), {, }),
+    - no carriage returns (`\\r`) or NUL bytes anywhere,
+    - no unquoted shell control/comment/expansion operators (;, |, &, <, >, `, $, (, ), {, }, #, \\n),
+    - no backslash-newline line continuations (`\\\\\\n`) outside or inside double quotes,
     - no command/variable expansion ($, `) inside double quotes,
     - balanced quotes.
 
-    Literal characters like `|` inside quotes (e.g. Android notification keys
-    `--key "0|com.kakao.talk|123|null|10001"`) are preserved safely.
+    Literal characters like `|` or `\\n` inside quotes (e.g. Android notification keys
+    `--key "0|com.kakao.talk|123|null|10001"` or multiline `--json '{...}'` payloads)
+    are preserved safely.
     """
-    if not command or "\n" in command or "\r" in command:
+    if not command or "\r" in command or "\x00" in command:
         return None
 
     tokens: list[str] = []
@@ -109,8 +111,11 @@ def parse_safe_single_command(command: str) -> list[str] | None:
             elif ch == "\\":
                 if i + 1 >= n:
                     return None
+                nxt = command[i + 1]
+                if nxt in ("\n", "\r"):
+                    return None
                 i += 1
-                buf.append(command[i])
+                buf.append(nxt)
                 in_token = True
             elif ch in _UNQUOTED_UNSAFE_CHARS:
                 return None
@@ -131,6 +136,8 @@ def parse_safe_single_command(command: str) -> list[str] | None:
                 if i + 1 >= n:
                     return None
                 nxt = command[i + 1]
+                if nxt in ("\n", "\r"):
+                    return None
                 if nxt in ('"', "\\", "$", "`"):
                     buf.append(nxt)
                     i += 1
@@ -208,6 +215,7 @@ def command_touches_sensitive_path(
     command: str,
     *,
     home_dir: Path,
+    cwd: Path | None = None,
     extra_deny_patterns: Iterable[str] = (),
 ) -> tuple[bool, str]:
     """Conservative lexical check for protected paths inside shell command strings."""
@@ -237,9 +245,30 @@ def command_touches_sensitive_path(
     for raw_tok in command.split():
         tok = raw_tok.strip("\"'`,;")
         if "/" in tok or tok.startswith("~") or tok == ".env" or tok.startswith(".env."):
-            blocked, reason = is_sensitive_path(tok, home_dir=home_dir, extra_deny_patterns=extra_deny_patterns)
+            blocked, reason = is_sensitive_path(tok, home_dir=home_dir, cwd=cwd, extra_deny_patterns=extra_deny_patterns)
             if blocked:
                 return True, reason
+
+    # Also check parsed argv tokens (catches quote concatenation like ".e""nv" or --file=.env)
+    safe_argv = parse_safe_single_command(command)
+    if safe_argv:
+        for arg in safe_argv:
+            candidates = [arg]
+            if "=" in arg:
+                _, rhs = arg.split("=", 1)
+                if rhs:
+                    candidates.append(rhs)
+            for cand in candidates:
+                tok = cand.strip("\"'`,;")
+                if "/" in tok or tok.startswith("~") or tok == ".env" or tok.startswith(".env."):
+                    blocked, reason = is_sensitive_path(
+                        tok,
+                        home_dir=home_dir,
+                        cwd=cwd,
+                        extra_deny_patterns=extra_deny_patterns,
+                    )
+                    if blocked:
+                        return True, reason
 
     return False, ""
 

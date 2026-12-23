@@ -566,11 +566,11 @@ _MULTI_SUBCMD_BINS: frozenset[str] = frozenset(
     }
 )
 
-_SUBCMD_TOKEN_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9:_-]{0,31}$")
+_SUBCMD_TOKEN_RE = re.compile(r"\A[a-zA-Z][a-zA-Z0-9:_-]{0,31}\Z")
 
 
 def _derive_shell_prefix(argv: list[str]) -> list[str] | None:
-    if not argv:
+    if not argv or not argv[0].strip() or "\n" in argv[0] or "\r" in argv[0]:
         return None
     prog = Path(argv[0]).name.lower()
     if prog == "uv" and len(argv) >= 3 and argv[1] == "run":
@@ -581,9 +581,11 @@ def _derive_shell_prefix(argv: list[str]) -> list[str] | None:
     if prog in _DISALLOWED_SHELL_PREFIX_BINS:
         return None
     if prog in _SCRIPT_RUNNER_BINS:
-        if len(argv) < 2 or not argv[1].strip() or argv[1].startswith("-"):
+        if len(argv) < 2 or not argv[1].strip() or argv[1].startswith("-") or "\n" in argv[1] or "\r" in argv[1]:
             return None
         return [argv[0], argv[1]]
+    if prog == "agy-pulse" and len(argv) >= 3 and argv[1] == "android" and argv[2] == "call":
+        return None
     prefix = [argv[0]]
     max_sub = 2 if prog in _MULTI_SUBCMD_BINS else 1
     for tok in argv[1 : 1 + max_sub]:
@@ -657,10 +659,14 @@ def _extract_android_action(argv: list[str]) -> str | None:
         return None
     if argv[idx] != "agy-pulse" or argv[idx + 1] != "android":
         return None
+    if "\n" in argv[idx + 2] or "\r" in argv[idx + 2]:
+        return None
     sub = argv[idx + 2].strip().lower()
     if sub in _ANDROID_SUBCMD_TO_CANON:
         return _ANDROID_SUBCMD_TO_CANON[sub]
     if sub == "call" and len(argv) >= idx + 4 and not argv[idx + 3].startswith("-"):
+        if "\n" in argv[idx + 3] or "\r" in argv[idx + 3]:
+            return None
         return _normalize_android_action_name(argv[idx + 3])
     return None
 
@@ -732,7 +738,12 @@ class PolicyEngine:
             if android_action:
                 out_path = _extract_cli_out_path(safe_argv)
                 if out_path is not None:
-                    if not out_path.strip() or not is_within_dir(out_path, self.workspace_dir, cwd=effective_cwd):
+                    if (
+                        not out_path.strip()
+                        or "\n" in out_path
+                        or "\r" in out_path
+                        or not is_within_dir(out_path, self.workspace_dir, cwd=effective_cwd)
+                    ):
                         return None
                 return AllowlistRuleSpec(
                     rule_type="android_action",
@@ -894,6 +905,7 @@ class PolicyEngine:
                 blocked, reason = command_touches_sensitive_path(
                     candidate,
                     home_dir=self.home_dir,
+                    cwd=effective_cwd,
                     extra_deny_patterns=self.cfg.deny_path_patterns,
                 )
                 if blocked:
@@ -992,8 +1004,8 @@ class PolicyEngine:
                 if android_action:
                     out_path = _extract_cli_out_path(safe_argv)
                     if out_path is not None:
-                        if not out_path.strip():
-                            return PolicyDecision("ask", "안드로이드 --out 경로가 비어 있음", summary)
+                        if not out_path.strip() or "\n" in out_path or "\r" in out_path:
+                            return PolicyDecision("ask", "안드로이드 --out 경로가 유효하지 않음", summary)
                         blocked, reason = is_sensitive_path(
                             out_path,
                             home_dir=self.home_dir,

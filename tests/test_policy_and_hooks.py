@@ -14,7 +14,7 @@ import pytest
 from agy_pulse.config import PolicyConfig, PulseConfig
 from agy_pulse.hook_server import HookServer
 from agy_pulse.policy import PolicyEngine
-from agy_pulse.security import redact_secrets
+from agy_pulse.security import parse_safe_single_command, redact_secrets
 from agy_pulse.store import PulseStore
 from agy_pulse.types import ActiveTurnContext, ApprovalRequest, TrustLevel
 from agy_pulse.workspace import ensure_workspaces
@@ -933,3 +933,211 @@ def test_hook_server_extracts_request_reason_from_transcript_and_installs_rule(t
             store.close()
 
     asyncio.run(_run())
+
+
+def test_parse_safe_single_command_quoted_multiline_and_shell_parity(tmp_path: Path) -> None:
+    """Quoted literal newlines are safe and match real POSIX/zsh tokenization; injection tricks remain blocked."""
+    # 1. Safe quoted multiline commands
+    multiline_json_cmd = (
+        "python3 /Users/jeon/.agy-pulse/workspace/scripts/asset_ledger.py add --json '{\n"
+        '  "date": "2026-12-23",\n'
+        '  "amount": 15000,\n'
+        '  "memo": "#점심 | 커피"\n'
+        "}'"
+    )
+    toks = parse_safe_single_command(multiline_json_cmd)
+    assert toks == [
+        "python3",
+        "/Users/jeon/.agy-pulse/workspace/scripts/asset_ledger.py",
+        "add",
+        "--json",
+        '{\n  "date": "2026-12-23",\n  "amount": 15000,\n  "memo": "#점심 | 커피"\n}',
+    ]
+
+    dq_multiline_cmd = 'agy-pulse android reply --key "0|com.kakao.talk|42" --text "안녕하세요\n#일정 확인 부탁드립니다"'
+    toks_dq = parse_safe_single_command(dq_multiline_cmd)
+    assert toks_dq == [
+        "agy-pulse",
+        "android",
+        "reply",
+        "--key",
+        "0|com.kakao.talk|42",
+        "--text",
+        "안녕하세요\n#일정 확인 부탁드립니다",
+    ]
+
+    # Escaped backslash followed by literal newline inside double quotes -> literal `\` + `\n`
+    escaped_bs_cmd = 'python3 script.py --msg "line1\\\\\nline2"'
+    toks_bs = parse_safe_single_command(escaped_bs_cmd)
+    assert toks_bs == ["python3", "script.py", "--msg", "line1\\\nline2"]
+
+    # Verify exact argv parity against real /bin/sh and /bin/zsh
+    dump_argv = tmp_path / "dump_argv.py"
+    dump_argv.write_text("import json, sys; print(json.dumps(sys.argv[1:]))\n", encoding="utf-8")
+    for shell_bin in ("/bin/sh", "/bin/zsh"):
+        if not Path(shell_bin).exists():
+            continue
+        for arg_expr in (
+            "'{\n  \"a\": 1,\n  \"memo\": \"#tag | ok\"\n}'",
+            '"안녕\n하세요"',
+            '"line1\\\\\nline2"',
+            r"\#literal-hash",
+        ):
+            cmd = f"{sys.executable} {dump_argv} --payload {arg_expr}"
+            parsed = parse_safe_single_command(cmd)
+            assert parsed is not None
+            res = subprocess.run([shell_bin, "-c", cmd], capture_output=True, text=True, check=True)
+            actual_args = json.loads(res.stdout)
+            assert parsed[2:] == actual_args, f"Shell parity mismatch on {shell_bin} for {arg_expr!r}"
+
+    # 2. Unsafe multiline / comment-smuggling / line-continuation / control-char commands MUST be rejected
+    for bad in (
+        # Unquoted newline = command separator
+        "python3 script.py --json '{}'\nrm -rf /",
+        # Carriage returns anywhere (spoofing / CRLF differential)
+        "python3 script.py --json '{\r\n  \"a\": 1\r\n}'",
+        'python3 script.py --msg "a\rb"',
+        "python3 script.py --msg a\rb",
+        # NUL byte
+        "python3 script.py --msg 'a\x00b'",
+        # Unquoted backslash-newline line continuation
+        "python3 script.py \\\n--json '{}'",
+        "python3 .en\\\nv",
+        # Double-quoted backslash-newline line continuation (POSIX removes \<LF>)
+        'python3 script.py ".en\\\nv"',
+        # Unquoted '#' comment smuggling a quote to hide a second line command!
+        "python3 script.py # '\nrm -rf /\n# '",
+        "python3 script.py # trailing comment",
+        # Command / variable expansion inside multiline double quotes
+        'python3 script.py --msg "hello\n$(id)"',
+        'python3 script.py --msg "hello\n`whoami`"',
+        'python3 script.py --msg "hello\n$HOME"',
+        # Unclosed multiline quote
+        "python3 script.py --json '{\n  \"a\": 1",
+    ):
+        assert parse_safe_single_command(bad) is None, f"Expected None for unsafe command: {bad!r}"
+
+
+def test_policy_quoted_multiline_allowlist_and_sensitive_path_guards(tmp_path: Path) -> None:
+    home = tmp_path / "pulse_home"
+    ws = home / "workspace"
+    (ws / "scripts").mkdir(parents=True)
+    script = ws / "scripts" / "asset_ledger.py"
+    script.write_text("# dummy\n", encoding="utf-8")
+
+    store = PulseStore(home / "pulse.db")
+    try:
+        engine = PolicyEngine(PolicyConfig(mode="hybrid"), home_dir=home, workspace_dir=ws, store=store)
+
+        # 1. Multiline single-quoted JSON derives a normal script-runner shell_prefix rule
+        multiline_cmd = (
+            f"python3 {script} add --json '{{\n"
+            '  "date": "2026-12-23",\n'
+            '  "amount": 15000\n'
+            "}'"
+        )
+        spec = engine.derive_allowlist_rule(
+            tool_name="run_command",
+            tool_args={"CommandLine": multiline_cmd},
+            trust=TrustLevel.TRUSTED,
+        )
+        assert spec is not None
+        assert spec.rule_type == "shell_prefix"
+        assert spec.pattern == f"python3 {script}"
+
+        # Save rule and verify subsequent multiline calls auto-approve while injections still ask
+        store.add_allowlist_rule(
+            rule_type=spec.rule_type,
+            pattern=spec.pattern,
+            trust_scope=spec.trust_scope,
+            label=spec.label,
+            created_by="android:test",
+        )
+        assert (
+            engine.evaluate(
+                lane="main",
+                tool_name="run_command",
+                tool_args={"CommandLine": multiline_cmd},
+                turn=_turn(TrustLevel.TRUSTED),
+                kill_switch=False,
+            ).action
+            == "auto_approve"
+        )
+        for injected in (
+            f"{multiline_cmd}\nrm -rf /tmp/pwn",
+            f"python3 {script} # '\nrm -rf /tmp/pwn\n# '",
+            f'python3 {script} --json "{{\\\n  \\"a\\": 1}}"',
+        ):
+            assert (
+                engine.evaluate(
+                    lane="main",
+                    tool_name="run_command",
+                    tool_args={"CommandLine": injected},
+                    turn=_turn(TrustLevel.TRUSTED),
+                    kill_switch=False,
+                ).action
+                == "ask"
+            ), f"Injected multiline command must not auto-approve: {injected!r}"
+            assert (
+                engine.derive_allowlist_rule(
+                    tool_name="run_command",
+                    tool_args={"CommandLine": injected},
+                    trust=TrustLevel.TRUSTED,
+                )
+                is None
+            )
+
+        # 2. Newlines inside prefix tokens (binary / script name / subcommand / android action / --out) are refused
+        for bad_prefix_cmd in (
+            "python3 'weird\nscript.py' --dry-run",
+            "'bad\nbin' arg",
+            "agy-pulse android call 'ui.tap\n' --params '{}'",
+            f"agy-pulse android call screen.capture --out '{ws / 'a\nb.jpg'}'",
+        ):
+            assert (
+                engine.derive_allowlist_rule(
+                    tool_name="run_command",
+                    tool_args={"CommandLine": bad_prefix_cmd},
+                    trust=TrustLevel.TRUSTED,
+                )
+                is None
+            ), f"Expected None for newline in rule prefix: {bad_prefix_cmd!r}"
+
+        # Subcommand with trailing newline does not match _SUBCMD_TOKEN_RE (does not include newline in pattern)
+        git_nl_spec = engine.derive_allowlist_rule(
+            tool_name="run_command",
+            tool_args={"CommandLine": "git 'commit\n' -m 'hi'"},
+            trust=TrustLevel.TRUSTED,
+        )
+        assert git_nl_spec is not None and "\n" not in git_nl_spec.pattern
+
+        # 3. Android action with multiline quoted --text derives normal android_action rule
+        and_multiline = engine.derive_allowlist_rule(
+            tool_name="run_command",
+            tool_args={"CommandLine": 'agy-pulse android reply --key "0|com.kakao.talk|1" --text "첫째 줄\n둘째 줄"'},
+            trust=TrustLevel.TRUSTED,
+        )
+        assert and_multiline is not None
+        assert and_multiline.rule_type == "android_action"
+        assert and_multiline.pattern == "notification.reply"
+
+        # 4. Quote-concatenation sensitive path obfuscation is denied even on an allowlisted script
+        for obfuscated in (
+            f"python3 {script} '.e''nv'",
+            f'python3 {script} --file=".e""nv"',
+            f"python3 {script} ./config.toml",
+        ):
+            cwd = home if "config.toml" in obfuscated else ws
+            assert (
+                engine.evaluate(
+                    lane="main",
+                    tool_name="run_command",
+                    tool_args={"CommandLine": obfuscated},
+                    turn=_turn(TrustLevel.TRUSTED),
+                    kill_switch=False,
+                    cwd=cwd,
+                ).action
+                == "deny"
+            ), f"Expected deny for obfuscated sensitive path: {obfuscated!r}"
+    finally:
+        store.close()
