@@ -12,12 +12,15 @@ from typing import TYPE_CHECKING, Any
 
 from agy_pulse.config import PolicyConfig
 from agy_pulse.security import (
+    SafeCompoundCommand,
     command_touches_sensitive_path,
     has_shell_metacharacters,
     is_sensitive_path,
     is_within_dir,
+    parse_safe_compound_command,
     parse_safe_single_command,
     redact_secrets,
+    resolve_redirect_path,
 )
 from agy_pulse.types import ActiveTurnContext, AllowlistRule, TrustLevel
 
@@ -149,10 +152,17 @@ class PolicyDecision:
 
 @dataclass(slots=True)
 class AllowlistRuleSpec:
-    rule_type: str  # android_action | mcp_tool | shell_prefix | file_dir | tool
+    rule_type: str  # android_action | mcp_tool | shell_prefix | shell_compound | file_dir | tool
     pattern: str
     trust_scope: str  # trusted | any
     label: str
+
+
+@dataclass(slots=True)
+class _RedirectCheckResult:
+    status: str  # ok | disallowed | deny
+    reason: str = ""
+    has_tmp_write: bool = False
 
 
 def normalize_shell_command(raw: Any) -> str:
@@ -506,6 +516,29 @@ _DISALLOWED_SHELL_PREFIX_BINS: frozenset[str] = frozenset(
         "xargs",
         "eval",
         "exec",
+        "source",
+        ".",
+        "command",
+        "builtin",
+        "nohup",
+        "timeout",
+        "nice",
+        "script",
+        "expect",
+        "awk",
+        "gawk",
+        "mawk",
+        "nawk",
+        "cd",
+        "pushd",
+        "popd",
+        "alias",
+        "export",
+        "set",
+        "unset",
+        "trap",
+        "declare",
+        "typeset",
         "rm",
         "rmdir",
         "dd",
@@ -568,9 +601,139 @@ _MULTI_SUBCMD_BINS: frozenset[str] = frozenset(
 
 _SUBCMD_TOKEN_RE = re.compile(r"\A[a-zA-Z][a-zA-Z0-9:_-]{0,31}\Z")
 
+_FIND_FORBIDDEN_PREDICATES: frozenset[str] = frozenset(
+    {
+        "-exec",
+        "-execdir",
+        "-ok",
+        "-okdir",
+        "-fprint",
+        "-fprint0",
+        "-fprintf",
+        "-fls",
+    }
+)
+_FIND_SAFE_LEADING_OPTS: frozenset[str] = frozenset({"-P", "-E", "-X", "-d", "-s", "-x"})
+_GLOB_CHARS: frozenset[str] = frozenset("*?[]")
+
+
+def _tmp_root() -> Path:
+    return Path("/tmp").resolve(strict=False)
+
+
+def _is_within_tmp_dir(resolved: Path) -> bool:
+    """Return True iff resolved is strictly inside /tmp (never /tmp itself)."""
+    return _tmp_root() in resolved.parents
+
+
+def _is_dev_null(resolved: Path) -> bool:
+    return resolved == Path("/dev/null").resolve(strict=False)
+
+
+def _is_safe_find_argv(
+    argv: list[str],
+    *,
+    cwd: Path,
+    home_dir: Path,
+    extra_deny_patterns: list[str] | tuple[str, ...] = (),
+) -> bool:
+    """Guard `find` against arbitrary execution/write predicates and unsafe `-delete`."""
+    args = argv[1:]
+    for tok in args:
+        if tok in _FIND_FORBIDDEN_PREDICATES:
+            return False
+
+    if "-delete" not in args:
+        return True
+
+    # `-delete` is allowed only when symlinks are NOT followed and every explicit
+    # search root resolves strictly inside /tmp (e.g. /tmp/digest, never /tmp or ~).
+    for tok in args:
+        if tok in ("-L", "-H", "-follow", "-f"):
+            return False
+
+    idx = 0
+    while idx < len(args) and args[idx] in _FIND_SAFE_LEADING_OPTS:
+        idx += 1
+
+    roots: list[str] = []
+    while idx < len(args):
+        tok = args[idx]
+        if tok.startswith("-") or tok in ("!", "(", ")", ","):
+            break
+        roots.append(tok)
+        idx += 1
+
+    if not roots:
+        return False
+
+    for root in roots:
+        if not root.strip() or "\n" in root or "\r" in root or "\x00" in root:
+            return False
+        if any(ch in _GLOB_CHARS for ch in root):
+            return False
+        resolved = _resolve_file_path(root, cwd)
+        if resolved is None or not _is_within_tmp_dir(resolved):
+            return False
+        blocked, _ = is_sensitive_path(
+            str(resolved),
+            home_dir=home_dir,
+            cwd=cwd,
+            extra_deny_patterns=extra_deny_patterns,
+        )
+        if blocked:
+            return False
+    return True
+
+
+def _is_safe_sed_argv(argv: list[str]) -> bool:
+    """Reject in-place file editing flags (`-i`, `--in-place`) for sed/gsed."""
+    for tok in argv[1:]:
+        if tok == "--":
+            break
+        if not tok.startswith("-") or tok == "-":
+            continue
+        if tok == "--in-place" or tok.startswith("--in-place="):
+            return False
+        if tok.startswith("-i"):
+            return False
+        if not tok.startswith("--") and "i" in tok[1:]:
+            return False
+    return True
+
+
+def _is_safe_segment_argv(
+    argv: list[str],
+    *,
+    cwd: Path,
+    home_dir: Path,
+    extra_deny_patterns: list[str] | tuple[str, ...] = (),
+) -> bool:
+    """Verify a parsed command argv does not carry dangerous execution/mutation flags."""
+    if not argv or not argv[0].strip() or "\n" in argv[0] or "\r" in argv[0] or "=" in argv[0]:
+        return False
+    prog = Path(argv[0]).name.lower()
+    if prog == "uv" and len(argv) >= 3 and argv[1] == "run":
+        return _is_safe_segment_argv(
+            argv[2:],
+            cwd=cwd,
+            home_dir=home_dir,
+            extra_deny_patterns=extra_deny_patterns,
+        )
+    if prog == "find":
+        return _is_safe_find_argv(
+            argv,
+            cwd=cwd,
+            home_dir=home_dir,
+            extra_deny_patterns=extra_deny_patterns,
+        )
+    if prog in ("sed", "gsed"):
+        return _is_safe_sed_argv(argv)
+    return True
+
 
 def _derive_shell_prefix(argv: list[str]) -> list[str] | None:
-    if not argv or not argv[0].strip() or "\n" in argv[0] or "\r" in argv[0]:
+    if not argv or not argv[0].strip() or "\n" in argv[0] or "\r" in argv[0] or "=" in argv[0]:
         return None
     prog = Path(argv[0]).name.lower()
     if prog == "uv" and len(argv) >= 3 and argv[1] == "run":
@@ -594,6 +757,26 @@ def _derive_shell_prefix(argv: list[str]) -> list[str] | None:
         else:
             break
     return prefix
+
+
+def _format_short_prefix(prefix: list[str]) -> str:
+    if not prefix:
+        return ""
+    head_name = Path(prefix[0]).name if "/" in prefix[0] else prefix[0]
+    if head_name.lower() == "uv" and len(prefix) >= 3 and prefix[1] == "run":
+        return f"uv run {_format_short_prefix(prefix[2:])}"
+    if head_name.lower() in _SCRIPT_RUNNER_BINS and len(prefix) >= 2:
+        script_name = Path(prefix[1]).name if "/" in prefix[1] else prefix[1]
+        return f"{head_name} {script_name}"
+    if len(prefix) == 1:
+        return head_name
+    return " ".join([head_name, *prefix[1:]])
+
+
+def _format_compound_label(prefixes: list[list[str]]) -> str:
+    parts = [_format_short_prefix(p) for p in prefixes if p]
+    joined = " · ".join(parts)
+    return f"복합 셸 ({_truncate_summary(joined, 95)})"
 
 
 def _resolve_file_path(raw: str, cwd: Path) -> Path | None:
@@ -729,38 +912,69 @@ class PolicyEngine:
         effective_cwd = (cwd or self.workspace_dir).resolve(strict=False)
 
         if tool_name in SHELL_TOOLS:
-            cmd = normalize_shell_command(tool_args.get("CommandLine") or tool_args.get("command") or "")
-            safe_argv = parse_safe_single_command(cmd)
-            if safe_argv is None:
-                return None
+            raw_cmd = tool_args.get("CommandLine") or tool_args.get("command") or ""
+            cmd = normalize_shell_command(raw_cmd)
+            for candidate in (str(raw_cmd), cmd):
+                if not candidate:
+                    continue
+                blocked, _ = command_touches_sensitive_path(
+                    candidate,
+                    home_dir=self.home_dir,
+                    cwd=effective_cwd,
+                    extra_deny_patterns=self.cfg.deny_path_patterns,
+                )
+                if blocked:
+                    return None
 
-            android_action = _extract_android_action(safe_argv)
-            if android_action:
-                out_path = _extract_cli_out_path(safe_argv)
-                if out_path is not None:
-                    if (
-                        not out_path.strip()
-                        or "\n" in out_path
-                        or "\r" in out_path
-                        or not is_within_dir(out_path, self.workspace_dir, cwd=effective_cwd)
-                    ):
-                        return None
-                return AllowlistRuleSpec(
-                    rule_type="android_action",
-                    pattern=android_action,
+            safe_argv = parse_safe_single_command(cmd)
+            if safe_argv is not None:
+                return self._derive_single_segment_rule(
+                    safe_argv,
                     trust_scope=trust_scope,
-                    label=f"안드로이드 {android_action}",
+                    cwd=effective_cwd,
                 )
 
-            prefix = _derive_shell_prefix(safe_argv)
-            if not prefix:
+            compound = parse_safe_compound_command(cmd)
+            if compound is None:
                 return None
-            pattern = shlex.join(prefix)
+
+            redir_res = self._check_compound_redirects(
+                compound,
+                trust=trust,
+                mode=self.cfg.mode.lower(),
+                cwd=effective_cwd,
+            )
+            if redir_res.status != "ok":
+                return None
+
+            if len(compound.segments) == 1:
+                return self._derive_single_segment_rule(
+                    list(compound.segments[0].argv),
+                    trust_scope=trust_scope,
+                    cwd=effective_cwd,
+                )
+
+            prefixes: list[list[str]] = []
+            for seg in compound.segments:
+                seg_argv = list(seg.argv)
+                if not _is_safe_segment_argv(
+                    seg_argv,
+                    cwd=effective_cwd,
+                    home_dir=self.home_dir,
+                    extra_deny_patterns=self.cfg.deny_path_patterns,
+                ):
+                    return None
+                prefix = _derive_shell_prefix(seg_argv)
+                if not prefix:
+                    return None
+                prefixes.append(prefix)
+
+            pattern = json.dumps([shlex.join(p) for p in prefixes], ensure_ascii=False)
             return AllowlistRuleSpec(
-                rule_type="shell_prefix",
+                rule_type="shell_compound",
                 pattern=pattern,
                 trust_scope=trust_scope,
-                label=f"셸 명령 ({pattern})",
+                label=_format_compound_label(prefixes),
             )
 
         if tool_name in FILE_WRITE_TOOLS:
@@ -850,7 +1064,122 @@ class PolicyEngine:
                 return rule
         return None
 
-    def _match_dynamic_shell_prefix(self, safe_argv: list[str], *, trust: TrustLevel) -> AllowlistRule | None:
+    def _derive_single_segment_rule(
+        self,
+        safe_argv: list[str],
+        *,
+        trust_scope: str,
+        cwd: Path,
+    ) -> AllowlistRuleSpec | None:
+        android_action = _extract_android_action(safe_argv)
+        if android_action:
+            out_path = _extract_cli_out_path(safe_argv)
+            if out_path is not None:
+                if (
+                    not out_path.strip()
+                    or "\n" in out_path
+                    or "\r" in out_path
+                    or not is_within_dir(out_path, self.workspace_dir, cwd=cwd)
+                ):
+                    return None
+            return AllowlistRuleSpec(
+                rule_type="android_action",
+                pattern=android_action,
+                trust_scope=trust_scope,
+                label=f"안드로이드 {android_action}",
+            )
+
+        if not _is_safe_segment_argv(
+            safe_argv,
+            cwd=cwd,
+            home_dir=self.home_dir,
+            extra_deny_patterns=self.cfg.deny_path_patterns,
+        ):
+            return None
+
+        prefix = _derive_shell_prefix(safe_argv)
+        if not prefix:
+            return None
+        pattern = shlex.join(prefix)
+        return AllowlistRuleSpec(
+            rule_type="shell_prefix",
+            pattern=pattern,
+            trust_scope=trust_scope,
+            label=f"셸 명령 ({pattern})",
+        )
+
+    def _check_compound_redirects(
+        self,
+        compound: SafeCompoundCommand,
+        *,
+        trust: TrustLevel,
+        mode: str,
+        cwd: Path,
+    ) -> _RedirectCheckResult:
+        has_tmp_write = False
+        for seg in compound.segments:
+            for redir in seg.redirects:
+                if redir.op == ">&":
+                    continue
+                resolved = resolve_redirect_path(redir, cwd=cwd)
+                if resolved is None:
+                    return _RedirectCheckResult("disallowed", f"리다이렉션 경로 해석 불가 ({redir.target})")
+
+                for candidate in (redir.target, str(resolved)):
+                    blocked, reason = is_sensitive_path(
+                        candidate,
+                        home_dir=self.home_dir,
+                        cwd=cwd,
+                        extra_deny_patterns=self.cfg.deny_path_patterns,
+                    )
+                    if blocked:
+                        return _RedirectCheckResult("deny", reason)
+
+                if redir.op == "<":
+                    continue
+
+                for protected in self._protected_hook_paths:
+                    if is_within_dir(str(resolved), protected, cwd=cwd):
+                        return _RedirectCheckResult("deny", f"Protected agy-pulse hook path blocked: {protected}")
+
+                if _is_dev_null(resolved):
+                    continue
+                if _is_within_tmp_dir(resolved):
+                    has_tmp_write = True
+                    continue
+
+                in_memory = is_within_dir(str(resolved), self.memory_dir, cwd=cwd)
+                in_workspace = is_within_dir(str(resolved), self.workspace_dir, cwd=cwd)
+                in_allow_write = any(is_within_dir(str(resolved), d, cwd=cwd) for d in self._allow_write_dirs)
+                if trust == TrustLevel.TRUSTED and mode in ("hybrid", "autonomous") and (in_memory or in_allow_write):
+                    continue
+                if trust == TrustLevel.TRUSTED and mode == "autonomous" and in_workspace:
+                    continue
+                if self._match_dynamic_file_dir([str(resolved)], trust=trust, cwd=cwd) is not None:
+                    continue
+
+                return _RedirectCheckResult(
+                    "disallowed",
+                    f"허용 쓰기 경로 외 리다이렉션 ({redir.target})",
+                    has_tmp_write=has_tmp_write,
+                )
+        return _RedirectCheckResult("ok", "", has_tmp_write=has_tmp_write)
+
+    def _match_dynamic_shell_prefix(
+        self,
+        safe_argv: list[str],
+        *,
+        trust: TrustLevel,
+        cwd: Path | None = None,
+    ) -> AllowlistRule | None:
+        effective_cwd = cwd or self.workspace_dir
+        if not _is_safe_segment_argv(
+            safe_argv,
+            cwd=effective_cwd,
+            home_dir=self.home_dir,
+            extra_deny_patterns=self.cfg.deny_path_patterns,
+        ):
+            return None
         for rule in self._dynamic_rules():
             if rule.rule_type != "shell_prefix" or not _rule_scope_matches(rule.trust_scope, trust):
                 continue
@@ -861,6 +1190,113 @@ class PolicyEngine:
             if rule_tokens and len(safe_argv) >= len(rule_tokens) and safe_argv[: len(rule_tokens)] == rule_tokens:
                 return rule
         return None
+
+    def _match_dynamic_shell_compound(
+        self,
+        compound: SafeCompoundCommand,
+        *,
+        trust: TrustLevel,
+        cwd: Path,
+    ) -> AllowlistRule | None:
+        if len(compound.segments) < 2:
+            return None
+        for seg in compound.segments:
+            if not _is_safe_segment_argv(
+                list(seg.argv),
+                cwd=cwd,
+                home_dir=self.home_dir,
+                extra_deny_patterns=self.cfg.deny_path_patterns,
+            ):
+                return None
+
+        for rule in self._dynamic_rules():
+            if rule.rule_type != "shell_compound" or not _rule_scope_matches(rule.trust_scope, trust):
+                continue
+            try:
+                raw_parts = json.loads(rule.pattern)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(raw_parts, list) or len(raw_parts) != len(compound.segments):
+                continue
+
+            matched_all = True
+            for seg, part in zip(compound.segments, raw_parts):
+                if not isinstance(part, str) or not part.strip():
+                    matched_all = False
+                    break
+                try:
+                    rule_tokens = shlex.split(part)
+                except ValueError:
+                    matched_all = False
+                    break
+                if (
+                    not rule_tokens
+                    or len(seg.argv) < len(rule_tokens)
+                    or list(seg.argv[: len(rule_tokens)]) != rule_tokens
+                ):
+                    matched_all = False
+                    break
+            if matched_all:
+                return rule
+        return None
+
+    def _evaluate_safe_segment(
+        self,
+        seg_argv: list[str],
+        *,
+        trust: TrustLevel,
+        mode: str,
+        cwd: Path,
+    ) -> tuple[str, str, bool]:
+        """Evaluate one parsed shell segment; returns (action, reason, used_dynamic_rule)."""
+        android_action = _extract_android_action(seg_argv)
+        if android_action:
+            out_path = _extract_cli_out_path(seg_argv)
+            if out_path is not None:
+                if not out_path.strip() or "\n" in out_path or "\r" in out_path:
+                    return ("ask", "안드로이드 --out 경로가 유효하지 않음", False)
+                blocked, reason = is_sensitive_path(
+                    out_path,
+                    home_dir=self.home_dir,
+                    cwd=cwd,
+                    extra_deny_patterns=self.cfg.deny_path_patterns,
+                )
+                if blocked:
+                    return ("deny", reason, False)
+                if not is_within_dir(out_path, self.workspace_dir, cwd=cwd):
+                    return ("ask", f"워크스페이스 외부 안드로이드 출력 경로 ({out_path})", False)
+            if mode in ("hybrid", "autonomous") and self._allow_android_trusted:
+                if android_action in self._allow_android_untrusted:
+                    return ("auto_approve", f"Allowlisted Android action ({android_action})", False)
+                if trust == TrustLevel.TRUSTED and android_action in self._allow_android_trusted:
+                    return ("auto_approve", f"Allowlisted trusted Android action ({android_action})", False)
+            matched_and = self._match_dynamic_android_action(android_action, trust=trust)
+            if matched_and is not None:
+                return ("auto_approve", f"Saved allowlist rule [{matched_and.id}]: {matched_and.label}", True)
+            return ("ask", "", False)
+
+        if not _is_safe_segment_argv(
+            seg_argv,
+            cwd=cwd,
+            home_dir=self.home_dir,
+            extra_deny_patterns=self.cfg.deny_path_patterns,
+        ):
+            return ("ask", "", False)
+
+        seg_cmd = shlex.join(seg_argv)
+        if any(rx.search(seg_cmd) for rx in self._read_cmd_res):
+            return ("auto_approve", "Allowlisted read-only shell command", False)
+        if (
+            trust == TrustLevel.TRUSTED
+            and mode in ("hybrid", "autonomous")
+            and any(rx.search(seg_cmd) for rx in self._trusted_cmd_res)
+        ):
+            return ("auto_approve", "Allowlisted trusted daemon command", False)
+
+        matched_sh = self._match_dynamic_shell_prefix(seg_argv, trust=trust, cwd=cwd)
+        if matched_sh is not None:
+            return ("auto_approve", f"Saved allowlist rule [{matched_sh.id}]: {matched_sh.label}", True)
+        return ("ask", "", False)
 
     def _match_dynamic_simple(self, rule_type: str, key: str, *, trust: TrustLevel) -> AllowlistRule | None:
         for rule in self._dynamic_rules():
@@ -1041,13 +1477,71 @@ class PolicyEngine:
                             summary,
                         )
                 else:
-                    matched_sh = self._match_dynamic_shell_prefix(safe_argv, trust=trust)
+                    matched_sh = self._match_dynamic_shell_prefix(safe_argv, trust=trust, cwd=effective_cwd)
                     if matched_sh is not None:
                         return PolicyDecision(
                             "auto_approve",
                             f"Saved allowlist rule [{matched_sh.id}]: {matched_sh.label}",
                             summary,
                         )
+            else:
+                compound = parse_safe_compound_command(cmd)
+                if compound is not None:
+                    redir_res = self._check_compound_redirects(
+                        compound,
+                        trust=trust,
+                        mode=mode,
+                        cwd=effective_cwd,
+                    )
+                    if redir_res.status == "deny":
+                        return PolicyDecision("deny", redir_res.reason, summary)
+
+                    if redir_res.status == "ok":
+                        matched_compound = self._match_dynamic_shell_compound(
+                            compound,
+                            trust=trust,
+                            cwd=effective_cwd,
+                        )
+                        if matched_compound is not None:
+                            return PolicyDecision(
+                                "auto_approve",
+                                f"Saved allowlist rule [{matched_compound.id}]: {matched_compound.label}",
+                                summary,
+                            )
+
+                        seg_results = [
+                            self._evaluate_safe_segment(
+                                list(seg.argv),
+                                trust=trust,
+                                mode=mode,
+                                cwd=effective_cwd,
+                            )
+                            for seg in compound.segments
+                        ]
+                        for seg_action, seg_reason, _ in seg_results:
+                            if seg_action == "deny":
+                                return PolicyDecision("deny", seg_reason, summary)
+
+                        if all(seg_action == "auto_approve" for seg_action, _, _ in seg_results):
+                            any_dynamic = any(used_dyn for _, _, used_dyn in seg_results)
+                            tmp_ok = (
+                                not redir_res.has_tmp_write
+                                or (trust == TrustLevel.TRUSTED and mode in ("hybrid", "autonomous"))
+                                or any_dynamic
+                            )
+                            if tmp_ok:
+                                reason = (
+                                    seg_results[0][1]
+                                    if len(seg_results) == 1
+                                    else "Allowlisted compound shell command"
+                                )
+                                return PolicyDecision("auto_approve", reason, summary)
+
+                    if mode == "autonomous" and trust == TrustLevel.TRUSTED:
+                        return PolicyDecision("auto_approve", "Autonomous trusted shell command", summary)
+
+                    if redir_res.status == "disallowed":
+                        return PolicyDecision("ask", redir_res.reason, summary)
 
             if mode == "autonomous" and trust == TrustLevel.TRUSTED:
                 return PolicyDecision("auto_approve", "Autonomous trusted shell command", summary)

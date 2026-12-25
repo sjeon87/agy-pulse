@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
@@ -68,6 +69,102 @@ def has_shell_metacharacters(command: str) -> bool:
 
 
 _UNQUOTED_UNSAFE_CHARS: frozenset[str] = frozenset(";|&<>`$(){}#\r\n")
+
+# Characters always disallowed outside quotes even in safe compound commands
+# (expansions, subshells, brace groups/expansion, comments, unquoted newlines).
+_COMPOUND_ALWAYS_UNSAFE_CHARS: frozenset[str] = frozenset("`$(){}#\r\n")
+_GLOB_CHARS: frozenset[str] = frozenset("*?[]")
+_ENV_ASSIGN_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*=")
+
+# Shell reserved words and state/CWD-mutating builtins disallowed as compound command heads.
+_SHELL_CONTROL_AND_STATE_WORDS: frozenset[str] = frozenset(
+    {
+        # POSIX / bash / zsh reserved words
+        "if",
+        "then",
+        "elif",
+        "else",
+        "fi",
+        "for",
+        "in",
+        "do",
+        "done",
+        "while",
+        "until",
+        "case",
+        "esac",
+        "select",
+        "function",
+        "coproc",
+        "time",
+        "!",
+        "[[",
+        "]]",
+        "{",
+        "}",
+        # Builtins that mutate shell state, cwd, aliases, or execute arbitrary code
+        ".",
+        "source",
+        "eval",
+        "exec",
+        "command",
+        "builtin",
+        "alias",
+        "unalias",
+        "export",
+        "unset",
+        "set",
+        "shopt",
+        "setopt",
+        "unsetopt",
+        "trap",
+        "declare",
+        "typeset",
+        "local",
+        "readonly",
+        "enable",
+        "fc",
+        "hash",
+        "cd",
+        "pushd",
+        "popd",
+        "autoload",
+        "zmodload",
+        "emulate",
+        "vared",
+    }
+)
+
+_MAX_COMPOUND_SEGMENTS = 16
+
+
+@dataclass(frozen=True, slots=True)
+class SafeShellRedirect:
+    fd: int | None  # 0, 1, 2, or None
+    op: str  # "<", ">", ">>", "&>", "&>>", ">&"
+    target: str  # file path, or "1"/"2" for ">&"
+    expand_tilde: bool = False  # True iff target began with an unquoted ~
+
+
+@dataclass(frozen=True, slots=True)
+class SafeShellSegment:
+    argv: tuple[str, ...]
+    redirects: tuple[SafeShellRedirect, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class SafeCompoundCommand:
+    segments: tuple[SafeShellSegment, ...]
+    operators: tuple[str, ...] = ()  # each in ("&&", "||", ";", "|"), len == len(segments) - 1
+
+
+@dataclass(slots=True)
+class _ParsedWord:
+    text: str
+    had_quotes_or_escapes: bool
+    has_unquoted_glob: bool
+    leading_unquoted_tilde: bool
+    has_unquoted_equals: bool
 
 
 def parse_safe_single_command(command: str) -> list[str] | None:
@@ -152,6 +249,275 @@ def parse_safe_single_command(command: str) -> list[str] | None:
     if in_token:
         tokens.append("".join(buf))
     return tokens if tokens else None
+
+
+def parse_safe_compound_command(command: str) -> SafeCompoundCommand | None:
+    """Parse a bounded, safe compound POSIX/zsh shell command into segments and redirects.
+
+    Allows:
+    - Simple chains joined by `&&`, `||`, `;`, `|` (up to 16 segments).
+    - Bounded redirections per segment: `<`, `0<`, `>`, `1>`, `2>`, `>>`, `1>>`, `2>>`,
+      `&>`, `&>>`, and fd duplication `2>&1` / `1>&2`.
+    - Quoted literal characters (including multiline single/double-quoted args) with
+      exact POSIX/zsh escape semantics.
+
+    Strictly rejects (returns None):
+    - Carriage returns (`\\r`), NUL bytes, unquoted newlines, or backslash-newline continuations.
+    - Unquoted comments (`#`), expansions (`$`, `` ` ``), subshells/grouping (`()`, `{}`),
+      or double-quoted `$` / `` ` ``.
+    - Background execution (`&`), here-docs/strings (`<<`, `<<<`), read-write (`<>`),
+      clobber (`>|`), non-standard fds, or ambiguous `>&` file targets.
+    - Empty/dangling operators, bare redirections with no command, leading `VAR=val`
+      env assignments, or shell reserved words / CWD-mutating builtins (`cd`, `if`, `eval`, etc.).
+    - Redirection targets with unquoted glob chars (`*`, `?`, `[`, `]`), newlines, or `~user`.
+    """
+    if not command or "\r" in command or "\x00" in command:
+        return None
+
+    segments: list[SafeShellSegment] = []
+    operators: list[str] = []
+
+    cur_words: list[_ParsedWord] = []
+    cur_redirects: list[SafeShellRedirect] = []
+    pending_redir: tuple[int | None, str] | None = None
+
+    buf: list[str] = []
+    in_token = False
+    had_quotes_or_escapes = False
+    has_unquoted_glob = False
+    leading_unquoted_tilde = False
+    has_unquoted_equals = False
+    state = "none"  # none | single | double
+
+    def _reset_word() -> None:
+        nonlocal buf, in_token, had_quotes_or_escapes, has_unquoted_glob, leading_unquoted_tilde, has_unquoted_equals
+        buf = []
+        in_token = False
+        had_quotes_or_escapes = False
+        has_unquoted_glob = False
+        leading_unquoted_tilde = False
+        has_unquoted_equals = False
+
+    def _finish_word() -> bool:
+        nonlocal pending_redir
+        if not in_token:
+            return True
+        word = _ParsedWord(
+            text="".join(buf),
+            had_quotes_or_escapes=had_quotes_or_escapes,
+            has_unquoted_glob=has_unquoted_glob,
+            leading_unquoted_tilde=leading_unquoted_tilde,
+            has_unquoted_equals=has_unquoted_equals,
+        )
+        _reset_word()
+
+        if pending_redir is not None:
+            fd, op = pending_redir
+            pending_redir = None
+            if op == ">&":
+                if word.had_quotes_or_escapes or word.text not in ("1", "2"):
+                    return False
+                cur_redirects.append(SafeShellRedirect(fd=fd, op=op, target=word.text, expand_tilde=False))
+                return True
+            if not word.text or "\n" in word.text or "\r" in word.text or word.has_unquoted_glob:
+                return False
+            expand_tilde = False
+            if word.leading_unquoted_tilde:
+                if word.text != "~" and not word.text.startswith("~/"):
+                    return False
+                expand_tilde = True
+            cur_redirects.append(
+                SafeShellRedirect(fd=fd, op=op, target=word.text, expand_tilde=expand_tilde)
+            )
+            return True
+
+        cur_words.append(word)
+        return True
+
+    def _finish_segment() -> bool:
+        nonlocal cur_words, cur_redirects
+        if pending_redir is not None or not cur_words:
+            return False
+        head = cur_words[0]
+        if not head.text or "\n" in head.text or "\r" in head.text:
+            return False
+        if head.has_unquoted_equals and _ENV_ASSIGN_RE.match(head.text):
+            return False
+        if head.text in _SHELL_CONTROL_AND_STATE_WORDS:
+            return False
+        segments.append(
+            SafeShellSegment(
+                argv=tuple(w.text for w in cur_words),
+                redirects=tuple(cur_redirects),
+            )
+        )
+        if len(segments) > _MAX_COMPOUND_SEGMENTS:
+            return False
+        cur_words = []
+        cur_redirects = []
+        return True
+
+    def _consume_io_number(allowed_fds: tuple[str, ...]) -> tuple[bool, int | None]:
+        """Consume an immediately preceding unquoted digits-only token as an IO_NUMBER, if present."""
+        if not in_token:
+            return True, None
+        raw_txt = "".join(buf)
+        if not had_quotes_or_escapes and raw_txt.isdigit():
+            if raw_txt not in allowed_fds:
+                return False, None
+            _reset_word()
+            return True, int(raw_txt)
+        if not _finish_word():
+            return False, None
+        return True, None
+
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if state == "none":
+            if ch in (" ", "\t"):
+                if not _finish_word():
+                    return None
+            elif ch == "'":
+                state = "single"
+                in_token = True
+                had_quotes_or_escapes = True
+            elif ch == '"':
+                state = "double"
+                in_token = True
+                had_quotes_or_escapes = True
+            elif ch == "\\":
+                if i + 1 >= n:
+                    return None
+                nxt = command[i + 1]
+                if nxt in ("\n", "\r"):
+                    return None
+                i += 1
+                buf.append(nxt)
+                in_token = True
+                had_quotes_or_escapes = True
+            elif ch in _COMPOUND_ALWAYS_UNSAFE_CHARS:
+                return None
+            elif ch == ";":
+                if not _finish_word() or not _finish_segment():
+                    return None
+                operators.append(";")
+            elif ch == "|":
+                if not _finish_word() or not _finish_segment():
+                    return None
+                if i + 1 < n and command[i + 1] == "|":
+                    operators.append("||")
+                    i += 1
+                elif i + 1 < n and command[i + 1] == "&":
+                    return None
+                else:
+                    operators.append("|")
+            elif ch == "&":
+                if i + 1 < n and command[i + 1] == "&":
+                    if not _finish_word() or not _finish_segment():
+                        return None
+                    operators.append("&&")
+                    i += 1
+                elif i + 1 < n and command[i + 1] == ">":
+                    if pending_redir is not None:
+                        return None
+                    if not _finish_word():
+                        return None
+                    if i + 2 < n and command[i + 2] == ">":
+                        pending_redir = (None, "&>>")
+                        i += 2
+                    else:
+                        pending_redir = (None, "&>")
+                        i += 1
+                else:
+                    return None
+            elif ch == "<":
+                if pending_redir is not None:
+                    return None
+                if i + 1 < n and command[i + 1] in ("<", ">", "&"):
+                    return None
+                ok, fd = _consume_io_number(("0",))
+                if not ok:
+                    return None
+                pending_redir = (fd, "<")
+            elif ch == ">":
+                if pending_redir is not None:
+                    return None
+                if i + 1 < n and command[i + 1] == "|":
+                    return None
+                ok, fd = _consume_io_number(("1", "2"))
+                if not ok:
+                    return None
+                if i + 1 < n and command[i + 1] == ">":
+                    pending_redir = (fd, ">>")
+                    i += 1
+                elif i + 1 < n and command[i + 1] == "&":
+                    if fd not in (1, 2):
+                        return None
+                    pending_redir = (fd, ">&")
+                    i += 1
+                else:
+                    pending_redir = (fd, ">")
+            else:
+                if not in_token and ch == "~":
+                    leading_unquoted_tilde = True
+                if ch in _GLOB_CHARS:
+                    has_unquoted_glob = True
+                if ch == "=":
+                    has_unquoted_equals = True
+                buf.append(ch)
+                in_token = True
+        elif state == "single":
+            if ch == "'":
+                state = "none"
+            else:
+                buf.append(ch)
+        elif state == "double":
+            if ch == '"':
+                state = "none"
+            elif ch in ("$", "`"):
+                return None
+            elif ch == "\\":
+                if i + 1 >= n:
+                    return None
+                nxt = command[i + 1]
+                if nxt in ("\n", "\r"):
+                    return None
+                if nxt in ('"', "\\", "$", "`"):
+                    buf.append(nxt)
+                    i += 1
+                else:
+                    buf.append("\\")
+            else:
+                buf.append(ch)
+        i += 1
+
+    if state != "none":
+        return None
+    if not _finish_word():
+        return None
+    if not _finish_segment():
+        return None
+    if not segments or len(operators) != len(segments) - 1:
+        return None
+    return SafeCompoundCommand(segments=tuple(segments), operators=tuple(operators))
+
+
+def resolve_redirect_path(redir: SafeShellRedirect, cwd: Path | None = None) -> Path | None:
+    """Resolve a parsed redirection target path matching shell tilde semantics."""
+    s = redir.target.strip()
+    if not s or "\n" in s or "\r" in s or "\x00" in s:
+        return None
+    try:
+        p = Path(s).expanduser() if redir.expand_tilde else Path(s)
+        if not p.is_absolute():
+            if cwd is None:
+                return None
+            p = cwd / p
+        return p.resolve(strict=False)
+    except Exception:
+        return None
 
 
 def _resolve_path_safe(raw: str, cwd: Path | None = None) -> Path | None:
@@ -249,26 +615,40 @@ def command_touches_sensitive_path(
             if blocked:
                 return True, reason
 
-    # Also check parsed argv tokens (catches quote concatenation like ".e""nv" or --file=.env)
+    # Also check parsed argv & redirect tokens (catches quote concatenation like ".e""nv" or --file=.env)
+    parsed_tokens: list[str] = []
     safe_argv = parse_safe_single_command(command)
     if safe_argv:
-        for arg in safe_argv:
-            candidates = [arg]
-            if "=" in arg:
-                _, rhs = arg.split("=", 1)
-                if rhs:
-                    candidates.append(rhs)
-            for cand in candidates:
-                tok = cand.strip("\"'`,;")
-                if "/" in tok or tok.startswith("~") or tok == ".env" or tok.startswith(".env."):
-                    blocked, reason = is_sensitive_path(
-                        tok,
-                        home_dir=home_dir,
-                        cwd=cwd,
-                        extra_deny_patterns=extra_deny_patterns,
-                    )
-                    if blocked:
-                        return True, reason
+        parsed_tokens.extend(safe_argv)
+    else:
+        safe_compound = parse_safe_compound_command(command)
+        if safe_compound is not None:
+            for seg in safe_compound.segments:
+                parsed_tokens.extend(seg.argv)
+                for redir in seg.redirects:
+                    if redir.op != ">&":
+                        parsed_tokens.append(redir.target)
+                        resolved_redir = resolve_redirect_path(redir, cwd=cwd)
+                        if resolved_redir is not None:
+                            parsed_tokens.append(str(resolved_redir))
+
+    for arg in parsed_tokens:
+        candidates = [arg]
+        if "=" in arg:
+            _, rhs = arg.split("=", 1)
+            if rhs:
+                candidates.append(rhs)
+        for cand in candidates:
+            tok = cand.strip("\"'`,;")
+            if "/" in tok or tok.startswith("~") or tok == ".env" or tok.startswith(".env."):
+                blocked, reason = is_sensitive_path(
+                    tok,
+                    home_dir=home_dir,
+                    cwd=cwd,
+                    extra_deny_patterns=extra_deny_patterns,
+                )
+                if blocked:
+                    return True, reason
 
     return False, ""
 

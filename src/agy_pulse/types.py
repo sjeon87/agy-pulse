@@ -122,7 +122,7 @@ class ActiveTurnContext:
 @dataclass(slots=True)
 class AllowlistRule:
     id: str
-    rule_type: str  # android_action | mcp_tool | shell_prefix | file_dir | tool
+    rule_type: str  # android_action | mcp_tool | shell_prefix | shell_compound | file_dir | tool
     pattern: str
     trust_scope: str  # trusted | any
     label: str

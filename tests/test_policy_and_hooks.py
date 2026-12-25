@@ -14,7 +14,13 @@ import pytest
 from agy_pulse.config import PolicyConfig, PulseConfig
 from agy_pulse.hook_server import HookServer
 from agy_pulse.policy import PolicyEngine
-from agy_pulse.security import parse_safe_single_command, redact_secrets
+from agy_pulse.security import (
+    SafeShellRedirect,
+    parse_safe_compound_command,
+    parse_safe_single_command,
+    redact_secrets,
+    resolve_redirect_path,
+)
 from agy_pulse.store import PulseStore
 from agy_pulse.types import ActiveTurnContext, ApprovalRequest, TrustLevel
 from agy_pulse.workspace import ensure_workspaces
@@ -1141,3 +1147,717 @@ def test_policy_quoted_multiline_allowlist_and_sensitive_path_guards(tmp_path: P
             ), f"Expected deny for obfuscated sensitive path: {obfuscated!r}"
     finally:
         store.close()
+
+
+def test_parse_safe_compound_command_and_shell_parity(tmp_path: Path) -> None:
+    """Safe compound parser handles chains & bounded redirects with POSIX/zsh parity and rejects injections."""
+    # 1. Realistic digest chains, pipelines, redirects, fd dups, escaped parens, multiline quotes
+    c1 = (
+        "mkdir -p /tmp/digest && "
+        "find /tmp/digest -type f \\( -name '*.txt' -o -name '*.json' \\) -delete && "
+        "/opt/skills/freshrss.sh headlines --hours 24 > /tmp/digest/headlines_raw.txt 2>&1 && "
+        "wc -l /tmp/digest/headlines_raw.txt"
+    )
+    parsed = parse_safe_compound_command(c1)
+    assert parsed is not None
+    assert parsed.operators == ("&&", "&&", "&&")
+    assert len(parsed.segments) == 4
+    assert parsed.segments[0].argv == ("mkdir", "-p", "/tmp/digest")
+    assert parsed.segments[1].argv == (
+        "find",
+        "/tmp/digest",
+        "-type",
+        "f",
+        "(",
+        "-name",
+        "*.txt",
+        "-o",
+        "-name",
+        "*.json",
+        ")",
+        "-delete",
+    )
+    assert parsed.segments[2].argv == ("/opt/skills/freshrss.sh", "headlines", "--hours", "24")
+    assert parsed.segments[2].redirects == (
+        SafeShellRedirect(fd=None, op=">", target="/tmp/digest/headlines_raw.txt", expand_tilde=False),
+        SafeShellRedirect(fd=2, op=">&", target="1", expand_tilde=False),
+    )
+    assert parsed.segments[3].argv == ("wc", "-l", "/tmp/digest/headlines_raw.txt")
+
+    # Pipeline + input redirect + /dev/null + no-space operators + prefix redirect + tilde semantics
+    p_pipe = parse_safe_compound_command("wc -l < /tmp/in.txt 2>/dev/null|head -n 5; > ~/out.txt echo 'hi'")
+    assert p_pipe is not None
+    assert p_pipe.operators == ("|", ";")
+    assert p_pipe.segments[0].redirects == (
+        SafeShellRedirect(fd=None, op="<", target="/tmp/in.txt", expand_tilde=False),
+        SafeShellRedirect(fd=2, op=">", target="/dev/null", expand_tilde=False),
+    )
+    assert p_pipe.segments[2].argv == ("echo", "hi")
+    assert p_pipe.segments[2].redirects == (
+        SafeShellRedirect(fd=None, op=">", target="~/out.txt", expand_tilde=True),
+    )
+
+    # Quoted ~ does NOT expand tilde, while unquoted ~/ DOES
+    p_qt = parse_safe_compound_command("echo hi > '~/literal.txt'")
+    assert p_qt is not None
+    assert p_qt.segments[0].redirects[0].expand_tilde is False
+    assert resolve_redirect_path(p_qt.segments[0].redirects[0], cwd=tmp_path) == (tmp_path / "~" / "literal.txt").resolve(strict=False)
+
+    # Quoted "2">file treats "2" as argv, while unquoted 2>file treats 2 as stderr fd
+    p_qfd = parse_safe_compound_command('echo "2">/tmp/out.txt')
+    assert p_qfd is not None
+    assert p_qfd.segments[0].argv == ("echo", "2")
+    assert p_qfd.segments[0].redirects[0].fd is None
+
+    p_ufd = parse_safe_compound_command("echo 2>/tmp/out.txt")
+    assert p_ufd is not None
+    assert p_ufd.segments[0].argv == ("echo",)
+    assert p_ufd.segments[0].redirects[0].fd == 2
+
+    # Real /bin/sh and /bin/zsh parity on IO_NUMBER vs quoted arg & redirect semantics
+    for shell_bin in ("/bin/sh", "/bin/zsh"):
+        if not Path(shell_bin).exists():
+            continue
+        out1 = tmp_path / f"out1_{Path(shell_bin).name}.txt"
+        cmd_q = f'echo "2">{out1}'
+        pq = parse_safe_compound_command(cmd_q)
+        assert pq is not None and pq.segments[0].argv == ("echo", "2")
+        subprocess.run([shell_bin, "-c", cmd_q], check=True)
+        assert out1.read_text(encoding="utf-8").strip() == "2"
+
+        out2 = tmp_path / f"out2_{Path(shell_bin).name}.txt"
+        cmd_u = f"echo hi 2>{out2}"
+        pu = parse_safe_compound_command(cmd_u)
+        assert pu is not None and pu.segments[0].argv == ("echo", "hi") and pu.segments[0].redirects[0].fd == 2
+        res = subprocess.run([shell_bin, "-c", cmd_u], capture_output=True, text=True, check=True)
+        assert res.stdout.strip() == "hi"
+        assert out2.read_text(encoding="utf-8") == ""
+
+    # 2. Unsafe / ambiguous / injection / state-mutating compound commands MUST return None
+    too_many = " && ".join(["ls"] * 17)
+    for bad in (
+        "",
+        "&& ls",
+        "ls &&",
+        "ls ;",
+        "ls |",
+        "ls && ; wc",
+        "ls | | wc",
+        "ls |& wc",
+        "ls & wc",
+        "ls &",
+        "> /tmp/only_redir",
+        "ls >",
+        "ls >> /tmp/a >",
+        "ls >>> /tmp/a",
+        "ls >| /tmp/a",
+        "ls <> /tmp/a",
+        "cat <<EOF",
+        "cat <<< hi",
+        "ls 3>/tmp/a",
+        "ls 2>&3",
+        "ls 2>&-",
+        "ls >&/tmp/a",
+        "ls <&0",
+        "ls > /tmp/*",
+        "ls > /tmp/file?.txt",
+        "ls > /tmp/[ab].txt",
+        "ls > ~root/a.txt",
+        "ls > ''",
+        "ls > '/tmp/a\nb.txt'",
+        "ls && echo $(whoami)",
+        'ls && echo "$(whoami)"',
+        "ls && echo `id`",
+        'ls && echo "$HOME"',
+        "ls && echo ${HOME}",
+        "(ls && wc)",
+        "{ ls; wc; }",
+        "ls /tmp/{a,b}",
+        "diff <(ls /tmp) <(ls /var)",
+        "ls # comment && wc",
+        "ls && wc\nrm -rf /",
+        "ls \\\n&& wc",
+        "PATH=/tmp/evil ls && wc",
+        'LD_PRELOAD="/tmp/evil.so" python3 app.py && wc -l /tmp/a',
+        "cd /etc && cat passwd",
+        "pushd /etc && ls",
+        "if ls; then wc; fi",
+        "for x in a b; do ls; done",
+        "source /tmp/a && ls",
+        ". /tmp/a && ls",
+        "eval ls && wc",
+        "export FOO=1 && ls",
+        "alias ls=rm && ls",
+        too_many,
+    ):
+        assert parse_safe_compound_command(bad) is None, f"Expected None for unsafe compound command: {bad!r}"
+
+
+def test_policy_compound_commands_allowlist_and_security_boundaries(tmp_path: Path) -> None:
+    """Compound shell commands support safe auto-evaluation, single shell_compound rules, and strict guards."""
+    home = tmp_path / "pulse_home"
+    ws = home / "workspace"
+    (ws / "memory").mkdir(parents=True)
+    vault = tmp_path / "vault"
+    vault.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir(parents=True)
+    skills_dir = tmp_path / "skills"
+    skills_dir.mkdir(parents=True)
+
+    freshrss_sh = skills_dir / "freshrss.sh"
+    papers_py = skills_dir / "freshrss_papers_candidates.py"
+    extract_py = skills_dir / "extract_articles.py"
+
+    store = PulseStore(home / "pulse.db")
+    try:
+        engine = PolicyEngine(
+            PolicyConfig(mode="hybrid", allow_write_dirs=[str(vault)]),
+            home_dir=home,
+            workspace_dir=ws,
+            store=store,
+        )
+
+        # --- 1. Exact 3 real-world digest compound commands derive shell_compound rules & auto-approve once saved ---
+        cmd1 = (
+            "mkdir -p /tmp/digest && "
+            "find /tmp/digest -maxdepth 1 -type f -mtime +1 -delete && "
+            f"{freshrss_sh} headlines --hours 24 > /tmp/digest/headlines_raw.txt && "
+            "wc -l /tmp/digest/headlines_raw.txt"
+        )
+        cmd2 = (
+            "mkdir -p /tmp/papers-digest && "
+            "find /tmp/papers-digest -maxdepth 1 -type f && "
+            f"python3 {papers_py} --hours 24 --out /tmp/papers-digest/candidates.json && "
+            "wc -l /tmp/papers-digest/candidates.json"
+        )
+        cmd3 = (
+            f"python3 {extract_py} /tmp/digest/selected.json > /tmp/digest/articles_extracted.txt && "
+            "wc -l /tmp/digest/articles_extracted.txt"
+        )
+
+        for idx, cmd in enumerate((cmd1, cmd2, cmd3), start=1):
+            # Initially asks on trusted turn
+            dec_before = engine.evaluate(
+                lane="main",
+                tool_name="run_command",
+                tool_args={"CommandLine": cmd},
+                turn=_turn(TrustLevel.TRUSTED),
+                kill_switch=False,
+            )
+            assert dec_before.action == "ask", f"cmd{idx} should ask before allowlisting"
+
+            spec = engine.derive_allowlist_rule(
+                tool_name="run_command",
+                tool_args={"CommandLine": cmd},
+                trust=TrustLevel.TRUSTED,
+            )
+            assert spec is not None, f"cmd{idx} should derive a shell_compound rule"
+            assert spec.rule_type == "shell_compound"
+            assert spec.trust_scope == "trusted"
+            assert len(spec.label) <= 120
+
+            req = ApprovalRequest(
+                id=f"apr_{idx}",
+                lane="main",
+                tool_name="run_command",
+                tool_args={"CommandLine": cmd},
+                summary=dec_before.summary,
+                reason=dec_before.reason,
+                turn_source="telegram",
+                turn_trust=TrustLevel.TRUSTED,
+                allow_rule_type=spec.rule_type,
+                allow_rule_pattern=spec.pattern,
+                allow_rule_trust_scope=spec.trust_scope,
+                allow_rule_label=spec.label,
+            )
+            assert req.can_always_allow is True
+
+            store.add_allowlist_rule(
+                rule_type=spec.rule_type,
+                pattern=spec.pattern,
+                trust_scope=spec.trust_scope,
+                label=spec.label,
+                created_by="telegram:user",
+            )
+
+            # Now auto-approves on trusted turn
+            dec_after = engine.evaluate(
+                lane="main",
+                tool_name="run_command",
+                tool_args={"CommandLine": cmd},
+                turn=_turn(TrustLevel.TRUSTED),
+                kill_switch=False,
+            )
+            assert dec_after.action == "auto_approve", f"cmd{idx} should auto_approve after saving shell_compound"
+
+            # Still asks on untrusted turn while trust_scope == "trusted"
+            dec_untrusted = engine.evaluate(
+                lane="main",
+                tool_name="run_command",
+                tool_args={"CommandLine": cmd},
+                turn=_turn(TrustLevel.UNTRUSTED, "email"),
+                kill_switch=False,
+            )
+            assert dec_untrusted.action == "ask", f"cmd{idx} must ask on untrusted turn when scope=trusted"
+
+            # Kill switch still denies
+            dec_kill = engine.evaluate(
+                lane="main",
+                tool_name="run_command",
+                tool_args={"CommandLine": cmd},
+                turn=_turn(TrustLevel.TRUSTED),
+                kill_switch=True,
+            )
+            assert dec_kill.action == "deny"
+
+        # Verify cmd1 also matches with varied safe args/output under /tmp or allow_write_dirs,
+        # and does NOT over-match single commands, different scripts, extra segments, or unsafe flags/paths.
+        cmd1_varied = (
+            "mkdir -p /tmp/digest/run2 && "
+            "find /tmp/digest/run2 -type f && "
+            f"{freshrss_sh} headlines --hours 48 > {vault / 'headlines.txt'} && "
+            f"wc -l {vault / 'headlines.txt'}"
+        )
+        assert (
+            engine.evaluate(
+                lane="main",
+                tool_name="run_command",
+                tool_args={"CommandLine": cmd1_varied},
+                turn=_turn(TrustLevel.TRUSTED),
+                kill_switch=False,
+            ).action
+            == "auto_approve"
+        )
+
+        # Single subcommand does NOT match shell_compound
+        assert (
+            engine.evaluate(
+                lane="main",
+                tool_name="run_command",
+                tool_args={"CommandLine": "mkdir -p /tmp/other"},
+                turn=_turn(TrustLevel.TRUSTED),
+                kill_switch=False,
+            ).action
+            == "ask"
+        )
+
+        # Spoofed script path, extra segment, unsafe redirect, or dangerous find flags MUST NOT match
+        for tampered in (
+            f"python3 /tmp/evil_extract.py /tmp/digest/a.json > /tmp/digest/out.txt && wc -l /tmp/digest/out.txt",
+            f"{cmd3} && echo extra",
+            f"python3 {extract_py} /tmp/digest/a.json > {outside / 'leak.txt'} && wc -l /tmp/digest/a.json",
+            f"python3 {extract_py} /tmp/digest/a.json > /tmp/digest/ok.txt > {outside / 'leak.txt'} && wc -l /tmp/digest/ok.txt",
+            (
+                "mkdir -p /tmp/digest && "
+                f"find {vault} -type f -delete && "
+                f"{freshrss_sh} headlines > /tmp/digest/raw.txt && "
+                "wc -l /tmp/digest/raw.txt"
+            ),
+            (
+                "mkdir -p /tmp/digest && "
+                "find /tmp/digest -exec rm -rf {} \\; && "
+                f"{freshrss_sh} headlines > /tmp/digest/raw.txt && "
+                "wc -l /tmp/digest/raw.txt"
+            ),
+            (
+                "mkdir -p /tmp/digest && "
+                "find /tmp -delete && "
+                f"{freshrss_sh} headlines > /tmp/digest/raw.txt && "
+                "wc -l /tmp/digest/raw.txt"
+            ),
+            (
+                "mkdir -p /tmp/digest && "
+                "find /tmp/digest -L -delete && "
+                f"{freshrss_sh} headlines > /tmp/digest/raw.txt && "
+                "wc -l /tmp/digest/raw.txt"
+            ),
+        ):
+            assert (
+                engine.evaluate(
+                    lane="main",
+                    tool_name="run_command",
+                    tool_args={"CommandLine": tampered},
+                    turn=_turn(TrustLevel.TRUSTED),
+                    kill_switch=False,
+                ).action
+                == "ask"
+            ), f"Tampered compound command must not auto-approve: {tampered}"
+
+        # --- 2. Upgrading a shell_compound rule to trust_scope="any" permits untrusted runs (including /tmp) ---
+        cmd3_untrusted_spec = engine.derive_allowlist_rule(
+            tool_name="run_command",
+            tool_args={"CommandLine": cmd3},
+            trust=TrustLevel.UNTRUSTED,
+        )
+        assert cmd3_untrusted_spec is not None and cmd3_untrusted_spec.trust_scope == "any"
+        store.add_allowlist_rule(
+            rule_type=cmd3_untrusted_spec.rule_type,
+            pattern=cmd3_untrusted_spec.pattern,
+            trust_scope=cmd3_untrusted_spec.trust_scope,
+            label=cmd3_untrusted_spec.label,
+        )
+        assert (
+            engine.evaluate(
+                lane="main",
+                tool_name="run_command",
+                tool_args={"CommandLine": cmd3},
+                turn=_turn(TrustLevel.UNTRUSTED, "email"),
+                kill_switch=False,
+            ).action
+            == "auto_approve"
+        )
+        # Untrusted turn STILL cannot redirect into trusted-only allow_write_dirs (vault) without file_dir(any)
+        assert (
+            engine.evaluate(
+                lane="main",
+                tool_name="run_command",
+                tool_args={"CommandLine": f"python3 {extract_py} /tmp/a.json > {vault / 'u.txt'} && wc -l /tmp/a.json"},
+                turn=_turn(TrustLevel.UNTRUSTED, "email"),
+                kill_switch=False,
+            ).action
+            == "ask"
+        )
+        assert (
+            engine.derive_allowlist_rule(
+                tool_name="run_command",
+                tool_args={"CommandLine": f"python3 {extract_py} /tmp/a.json > {vault / 'u.txt'} && wc -l /tmp/a.json"},
+                trust=TrustLevel.UNTRUSTED,
+            )
+            is None
+        )
+
+        # --- 3. Individually allowlisted segments + read-only chains auto-approve without shell_compound ---
+        assert (
+            engine.evaluate(
+                lane="main",
+                tool_name="run_command",
+                tool_args={"CommandLine": "ls /tmp 2>/dev/null | wc -l"},
+                turn=_turn(TrustLevel.UNTRUSTED, "email"),
+                kill_switch=False,
+            ).action
+            == "auto_approve"
+        )
+        # Read-only + /tmp redirect: trusted hybrid auto-approves, untrusted hybrid asks, strict asks
+        tmp_redir_read = "ls /tmp > /tmp/digest/ls_out.txt && wc -l /tmp/digest/ls_out.txt"
+        assert (
+            engine.evaluate(
+                lane="main",
+                tool_name="run_command",
+                tool_args={"CommandLine": tmp_redir_read},
+                turn=_turn(TrustLevel.TRUSTED),
+                kill_switch=False,
+            ).action
+            == "auto_approve"
+        )
+        assert (
+            engine.evaluate(
+                lane="main",
+                tool_name="run_command",
+                tool_args={"CommandLine": tmp_redir_read},
+                turn=_turn(TrustLevel.UNTRUSTED, "email"),
+                kill_switch=False,
+            ).action
+            == "ask"
+        )
+        strict_engine = PolicyEngine(PolicyConfig(mode="strict"), home_dir=home, workspace_dir=ws, store=store)
+        assert (
+            strict_engine.evaluate(
+                lane="main",
+                tool_name="run_command",
+                tool_args={"CommandLine": tmp_redir_read},
+                turn=_turn(TrustLevel.TRUSTED),
+                kill_switch=False,
+            ).action
+            == "ask"
+        )
+
+        # Single command with safe redirect derives shell_prefix and enables compound use with read commands
+        other_py = skills_dir / "helper.py"
+        single_redir_cmd = f"python3 {other_py} --mode fast > /tmp/digest/helper.txt"
+        single_spec = engine.derive_allowlist_rule(
+            tool_name="run_command",
+            tool_args={"CommandLine": single_redir_cmd},
+            trust=TrustLevel.TRUSTED,
+        )
+        assert single_spec is not None
+        assert single_spec.rule_type == "shell_prefix"
+        assert single_spec.pattern == f"python3 {other_py}"
+        store.add_allowlist_rule(
+            rule_type=single_spec.rule_type,
+            pattern=single_spec.pattern,
+            trust_scope=single_spec.trust_scope,
+            label=single_spec.label,
+        )
+        assert (
+            engine.evaluate(
+                lane="main",
+                tool_name="run_command",
+                tool_args={"CommandLine": f"{single_redir_cmd} && wc -l /tmp/digest/helper.txt"},
+                turn=_turn(TrustLevel.TRUSTED),
+                kill_switch=False,
+            ).action
+            == "auto_approve"
+        )
+
+        # Saved file_dir rule also allows output redirection to that directory
+        store.add_allowlist_rule(
+            rule_type="file_dir",
+            pattern=str(outside.resolve()),
+            trust_scope="trusted",
+            label="파일 쓰기 (outside)",
+        )
+        assert (
+            engine.evaluate(
+                lane="main",
+                tool_name="run_command",
+                tool_args={"CommandLine": f"python3 {other_py} > {outside / 'ok.txt'} && wc -l {outside / 'ok.txt'}"},
+                turn=_turn(TrustLevel.TRUSTED),
+                kill_switch=False,
+            ).action
+            == "auto_approve"
+        )
+
+        # --- 4. Protected hook paths, sensitive paths, symlink escape, and unsafe commands ---
+        auto_engine = PolicyEngine(PolicyConfig(mode="autonomous"), home_dir=home, workspace_dir=ws, store=store)
+        hook_target = ws / ".agents" / "hooks" / "pre_tool.py"
+        assert (
+            auto_engine.evaluate(
+                lane="main",
+                tool_name="run_command",
+                tool_args={"CommandLine": f"echo pwn > {hook_target} && wc -l {hook_target}"},
+                turn=_turn(TrustLevel.TRUSTED),
+                kill_switch=False,
+            ).action
+            == "deny"
+        )
+        assert (
+            engine.derive_allowlist_rule(
+                tool_name="run_command",
+                tool_args={"CommandLine": f"echo pwn > {hook_target} && wc -l {hook_target}"},
+                trust=TrustLevel.TRUSTED,
+            )
+            is None
+        )
+
+        # Sensitive path obfuscation in compound command & input/output redirects -> deny
+        for sens_cmd in (
+            f"mkdir -p /tmp/digest && cat '.e''nv' > /tmp/digest/leak.txt",
+            "wc -l < '.e''nv'",
+            f"echo hi > {home / '.env'} && ls /tmp",
+            f"python3 {other_py} > {home / 'config.toml'} && wc -l /tmp/a",
+        ):
+            assert (
+                engine.evaluate(
+                    lane="main",
+                    tool_name="run_command",
+                    tool_args={"CommandLine": sens_cmd},
+                    turn=_turn(TrustLevel.TRUSTED),
+                    kill_switch=False,
+                    cwd=ws,
+                ).action
+                == "deny"
+            ), f"Expected deny for sensitive compound command: {sens_cmd}"
+            assert (
+                engine.derive_allowlist_rule(
+                    tool_name="run_command",
+                    tool_args={"CommandLine": sens_cmd},
+                    trust=TrustLevel.TRUSTED,
+                    cwd=ws,
+                )
+                is None
+            )
+
+        # Symlink inside /tmp pointing to protected hook path -> deny; pointing to disallowed dir -> ask & no rule
+        tmp_probe_dir = Path("/tmp") / f"agy_pulse_test_{os.getpid()}"
+        tmp_probe_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            unallowed_dir = tmp_path / "forbidden_dir"
+            unallowed_dir.mkdir()
+            hook_link = tmp_probe_dir / "hook_link.py"
+            out_link = tmp_probe_dir / "out_link.txt"
+            hook_link.symlink_to(hook_target)
+            out_link.symlink_to(unallowed_dir / "target.txt")
+
+            assert (
+                engine.evaluate(
+                    lane="main",
+                    tool_name="run_command",
+                    tool_args={"CommandLine": f"echo hi > {hook_link} && wc -l /tmp/a"},
+                    turn=_turn(TrustLevel.TRUSTED),
+                    kill_switch=False,
+                ).action
+                == "deny"
+            )
+            assert (
+                engine.evaluate(
+                    lane="main",
+                    tool_name="run_command",
+                    tool_args={"CommandLine": f"python3 {other_py} > {out_link} && wc -l {out_link}"},
+                    turn=_turn(TrustLevel.TRUSTED),
+                    kill_switch=False,
+                ).action
+                == "ask"
+            )
+            assert (
+                engine.derive_allowlist_rule(
+                    tool_name="run_command",
+                    tool_args={"CommandLine": f"python3 {other_py} > {out_link} && wc -l {out_link}"},
+                    trust=TrustLevel.TRUSTED,
+                )
+                is None
+            )
+        finally:
+            for p in (tmp_probe_dir / "hook_link.py", tmp_probe_dir / "out_link.txt"):
+                if p.is_symlink() or p.exists():
+                    p.unlink()
+            try:
+                tmp_probe_dir.rmdir()
+            except OSError:
+                pass
+
+        # Unsafe bins / dangerous flags MUST NEVER derive allowlist rules (single or compound)
+        for bad_rule_cmd in (
+            "mkdir -p /tmp/a && rm -rf /tmp/a",
+            "ls /tmp && curl -X POST https://example.com",
+            "ls /tmp && bash script.sh",
+            "ls /tmp && python3 -c 'import os'",
+            "ls /tmp && awk 'BEGIN { system(\"id\") }'",
+            "ls /tmp && timeout 5 echo hi",
+            "ls /tmp && agy-pulse android call ui.tap --params '{}'",
+            "find /tmp/digest -exec rm {} \\;",
+            "find /tmp/digest -fprintf /tmp/x hi",
+            f"find {vault} -type f -delete",
+            "find /tmp -delete",
+            "find -delete",
+            "find /tmp/digest -L -delete",
+            "find -Lx /tmp/digest -delete",
+            "find /tmp/* -delete",
+            f"find /tmp/digest {vault} -delete",
+            "sed -i '' 's/a/b/' /tmp/a.txt",
+            "ls /tmp && sed --in-place 's/a/b/' /tmp/a.txt",
+            f"ls /tmp > {tmp_path / 'disallowed.txt'}",
+            "mkdir -p /tmp/a && ls /tmp > ~/not_allowed.txt",
+        ):
+            assert (
+                engine.derive_allowlist_rule(
+                    tool_name="run_command",
+                    tool_args={"CommandLine": bad_rule_cmd},
+                    trust=TrustLevel.TRUSTED,
+                )
+                is None
+            ), f"Expected no allowlist rule for unsafe command: {bad_rule_cmd}"
+
+        # Even if `find` is allowlisted via shell_prefix, dangerous find invocations MUST STILL ask
+        find_spec = engine.derive_allowlist_rule(
+            tool_name="run_command",
+            tool_args={"CommandLine": "find /tmp/digest -type f"},
+            trust=TrustLevel.TRUSTED,
+        )
+        assert find_spec is not None and find_spec.pattern == "find"
+        store.add_allowlist_rule(
+            rule_type=find_spec.rule_type,
+            pattern=find_spec.pattern,
+            trust_scope=find_spec.trust_scope,
+            label=find_spec.label,
+        )
+        assert (
+            engine.evaluate(
+                lane="main",
+                tool_name="run_command",
+                tool_args={"CommandLine": "find /tmp/digest -type f -delete"},
+                turn=_turn(TrustLevel.TRUSTED),
+                kill_switch=False,
+            ).action
+            == "auto_approve"
+        )
+        for bad_find in (
+            "find /tmp/digest -exec rm {} \\;",
+            f"find {vault} -delete",
+            "find /tmp -delete",
+            "find /tmp/digest -L -delete",
+        ):
+            assert (
+                engine.evaluate(
+                    lane="main",
+                    tool_name="run_command",
+                    tool_args={"CommandLine": bad_find},
+                    turn=_turn(TrustLevel.TRUSTED),
+                    kill_switch=False,
+                ).action
+                == "ask"
+            ), f"Dangerous find must not match saved find shell_prefix: {bad_find}"
+    finally:
+        store.close()
+
+
+def test_hook_server_compound_command_always_allow_roundtrip(tmp_path: Path) -> None:
+    """HookServer exposes can_always_allow for safe compound commands, persists shell_compound, and auto-approves next call."""
+
+    async def _run() -> None:
+        home = tmp_path / "pulse"
+        ws = home / "workspace"
+        (ws / "memory").mkdir(parents=True)
+        store = PulseStore(home / "pulse.db")
+        policy = PolicyEngine(PolicyConfig(mode="hybrid"), home_dir=home, workspace_dir=ws, store=store)
+
+        seen_reqs: list[ApprovalRequest] = []
+
+        async def _on_req(req: ApprovalRequest) -> None:
+            seen_reqs.append(req)
+            hook_server.resolve_approval(req.id, approved=True, always=True, actor="telegram:1")
+
+        hook_server = HookServer(
+            socket_path=home / "run" / "hook.sock",
+            policy=policy,
+            store=store,
+            get_active_turn=lambda lane: _turn(TrustLevel.TRUSTED),
+            is_kill_switch=lambda: False,
+            on_approval_request=_on_req,
+        )
+
+        try:
+            cmd = (
+                "python3 /opt/skills/extract_articles.py /tmp/digest/sel.json > /tmp/digest/out.txt && "
+                "wc -l /tmp/digest/out.txt"
+            )
+            # 1st call asks, exposes can_always_allow with shell_compound, and saves the rule
+            resp1 = await hook_server.evaluate_and_approve(
+                "main",
+                "run_command",
+                {"CommandLine": cmd, "toolSummary": "다이제스트 기사 본문 추출"},
+            )
+            assert resp1["decision"] == "auto_approve"
+            assert len(seen_reqs) == 1
+            req1 = seen_reqs[0]
+            assert req1.can_always_allow is True
+            assert req1.allow_rule_type == "shell_compound"
+            assert req1.saved_rule_id != ""
+            assert "복합 셸" in req1.allow_rule_label
+
+            # 2nd call with different safe args & /tmp output auto-approves without prompting again
+            cmd2 = (
+                "python3 /opt/skills/extract_articles.py /tmp/digest/sel2.json > /tmp/digest/out2.txt && "
+                "wc -l /tmp/digest/out2.txt"
+            )
+            resp2 = await hook_server.evaluate_and_approve(
+                "main",
+                "run_command",
+                {"CommandLine": cmd2, "toolSummary": "다이제스트 기사 본문 추출"},
+            )
+            assert resp2["decision"] == "auto_approve"
+            assert len(seen_reqs) == 1
+
+            # Deleting the saved rule revokes auto-approval immediately
+            assert store.delete_allowlist_rule(req1.saved_rule_id) is not None
+            resp3 = await hook_server.evaluate_and_approve(
+                "main",
+                "run_command",
+                {"CommandLine": cmd2},
+            )
+            assert resp3["decision"] == "auto_approve"
+            assert len(seen_reqs) == 2
+        finally:
+            store.close()
+
+    asyncio.run(_run())

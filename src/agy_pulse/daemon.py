@@ -363,7 +363,7 @@ class PulseDaemon:
         if approved and always:
             if req.saved_rule_id:
                 return f"🔓 승인 + 항상 허용 저장됨 ({req.allow_rule_label})"
-            return "✅ 1회 승인됨 (복합/위험 명령은 항상 허용 미저장)"
+            return "✅ 1회 승인됨 (안전상 항상 허용 규칙 미저장)"
         return "✅ 승인 처리됨" if approved else "❌ 거절 처리됨"
 
     async def handle_telegram_command(self, chat_id: str, cmd: str, arg: str) -> str | None:
