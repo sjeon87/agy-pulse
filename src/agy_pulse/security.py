@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import shlex
 from typing import Iterable
 
 from agy_pulse.env import LOADED_SECRET_VALUES
@@ -74,7 +75,72 @@ _UNQUOTED_UNSAFE_CHARS: frozenset[str] = frozenset(";|&<>`$(){}#\r\n")
 # (expansions, subshells, brace groups/expansion, comments, unquoted newlines).
 _COMPOUND_ALWAYS_UNSAFE_CHARS: frozenset[str] = frozenset("`$(){}#\r\n")
 _GLOB_CHARS: frozenset[str] = frozenset("*?[]")
-_ENV_ASSIGN_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*=")
+_ENV_NAME_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
+
+# Strict value validators for benign leading env assignments (e.g. `TZ=Asia/Seoul date ...`).
+# Never allow loader/PATH/interpreter/pager-altering variables (PATH, LD_*, DYLD_*, PYTHONPATH, PAGER, etc.).
+_SAFE_TZ_VALUE_RE = re.compile(r"\A[A-Za-z][A-Za-z0-9_+/-]{0,63}\Z")
+_SAFE_LOCALE_VALUE_RE = re.compile(r"\A[A-Za-z][A-Za-z0-9_.@-]{0,63}\Z")
+_SAFE_TERM_VALUE_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}\Z")
+_SAFE_BOOL_VALUE_RE = re.compile(r"\A(?:0|1|true|false)\Z", re.IGNORECASE)
+_SAFE_COLOR_VALUE_RE = re.compile(r"\A(?:0|1|2|3|true|false)\Z", re.IGNORECASE)
+_SAFE_ZERO_ONE_RE = re.compile(r"\A[01]\Z")
+_SAFE_DIM_VALUE_RE = re.compile(r"\A[1-9][0-9]{0,3}\Z")
+
+_SAFE_LOCALE_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "LANG",
+        "LC_ALL",
+        "LC_TIME",
+        "LC_CTYPE",
+        "LC_COLLATE",
+        "LC_MESSAGES",
+        "LC_NUMERIC",
+        "LC_MONETARY",
+    }
+)
+_SAFE_COLOR_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "NO_COLOR",
+        "CLICOLOR",
+        "CLICOLOR_FORCE",
+        "FORCE_COLOR",
+    }
+)
+_SAFE_ZERO_ONE_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "GIT_TERMINAL_PROMPT",
+        "PYTHONUNBUFFERED",
+        "PYTHONUTF8",
+    }
+)
+_SAFE_DIM_ENV_VARS: frozenset[str] = frozenset({"COLUMNS", "LINES"})
+_MAX_SAFE_ENV_ASSIGNMENTS = 8
+
+
+def is_safe_env_assignment(name: str, value: str) -> bool:
+    """Return True iff `name=value` is a strictly benign, execution-safe shell env prefix."""
+    if not name or not value or "\x00" in value or "\n" in value or "\r" in value:
+        return False
+    if name == "TZ":
+        return (
+            bool(_SAFE_TZ_VALUE_RE.match(value))
+            and "//" not in value
+            and not value.endswith("/")
+        )
+    if name in _SAFE_LOCALE_ENV_VARS:
+        return bool(_SAFE_LOCALE_VALUE_RE.match(value)) and ".." not in value
+    if name == "TERM":
+        return bool(_SAFE_TERM_VALUE_RE.match(value)) and ".." not in value
+    if name in _SAFE_COLOR_ENV_VARS:
+        return bool(_SAFE_COLOR_VALUE_RE.match(value))
+    if name == "CI":
+        return bool(_SAFE_BOOL_VALUE_RE.match(value))
+    if name in _SAFE_ZERO_ONE_ENV_VARS:
+        return bool(_SAFE_ZERO_ONE_RE.match(value))
+    if name in _SAFE_DIM_ENV_VARS:
+        return bool(_SAFE_DIM_VALUE_RE.match(value))
+    return False
 
 # Shell reserved words and state/CWD-mutating builtins disallowed as compound command heads.
 _SHELL_CONTROL_AND_STATE_WORDS: frozenset[str] = frozenset(
@@ -150,6 +216,7 @@ class SafeShellRedirect:
 class SafeShellSegment:
     argv: tuple[str, ...]
     redirects: tuple[SafeShellRedirect, ...] = ()
+    env: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,17 +232,56 @@ class _ParsedWord:
     has_unquoted_glob: bool
     leading_unquoted_tilde: bool
     has_unquoted_equals: bool
+    env_assignment: tuple[str, str] | None = None
+
+
+def _extract_safe_leading_env(
+    words: list[_ParsedWord],
+) -> tuple[tuple[tuple[str, str], ...], list[_ParsedWord]] | None:
+    """Validate and split benign leading `VAR=val` env assignments from a parsed command segment.
+
+    Rejects unknown/unsafe env vars (e.g. PATH, LD_PRELOAD, PYTHONPATH, PAGER), unsafe values
+    (e.g. path traversal in TZ/TERM/LC_*), bare assignments with no command, command heads
+    containing `=` (e.g. quoted `'TZ=...'` or `PATH+=...`), and shell control/state words.
+    """
+    envs: list[tuple[str, str]] = []
+    idx = 0
+    while idx < len(words) and words[idx].env_assignment is not None:
+        name, val = words[idx].env_assignment  # type: ignore[misc]
+        if not is_safe_env_assignment(name, val):
+            return None
+        envs.append((name, val))
+        if len(envs) > _MAX_SAFE_ENV_ASSIGNMENTS:
+            return None
+        idx += 1
+
+    rest = words[idx:]
+    if not rest:
+        return None
+
+    head = rest[0]
+    if not head.text or "\n" in head.text or "\r" in head.text:
+        return None
+    if "=" in head.text or head.has_unquoted_equals:
+        return None
+    if head.text in _SHELL_CONTROL_AND_STATE_WORDS:
+        return None
+
+    return tuple(envs), rest
 
 
 def parse_safe_single_command(command: str) -> list[str] | None:
     """Parse a single POSIX shell command with strict injection guards.
 
-    Returns argv tokens only when the command contains:
+    Returns argv tokens (with strictly validated benign leading env prefixes such as
+    `TZ=Asia/Seoul` or `LC_ALL=C` stripped) only when the command contains:
     - no carriage returns (`\\r`) or NUL bytes anywhere,
     - no unquoted shell control/comment/expansion operators (;, |, &, <, >, `, $, (, ), {, }, #, \\n),
     - no backslash-newline line continuations (`\\\\\\n`) outside or inside double quotes,
     - no command/variable expansion ($, `) inside double quotes,
-    - balanced quotes.
+    - balanced quotes,
+    - no disallowed leading env assignments (e.g. PATH=, LD_PRELOAD=), bare assignments, or
+      shell reserved words / state-mutating builtins.
 
     Literal characters like `|` or `\\n` inside quotes (e.g. Android notification keys
     `--key "0|com.kakao.talk|123|null|10001"` or multiline `--json '{...}'` payloads)
@@ -184,10 +290,42 @@ def parse_safe_single_command(command: str) -> list[str] | None:
     if not command or "\r" in command or "\x00" in command:
         return None
 
-    tokens: list[str] = []
+    words: list[_ParsedWord] = []
     buf: list[str] = []
     in_token = False
+    had_quotes_or_escapes = False
+    has_unquoted_equals = False
+    saw_equals = False
+    env_assign_name: str | None = None
     state = "none"  # none | single | double
+
+    def _finish_word() -> None:
+        nonlocal buf, in_token, had_quotes_or_escapes, has_unquoted_equals, saw_equals, env_assign_name
+        if not in_token:
+            return
+        text = "".join(buf)
+        env_assignment = (
+            (env_assign_name, text[len(env_assign_name) + 1 :])
+            if env_assign_name is not None
+            else None
+        )
+        words.append(
+            _ParsedWord(
+                text=text,
+                had_quotes_or_escapes=had_quotes_or_escapes,
+                has_unquoted_glob=False,
+                leading_unquoted_tilde=False,
+                has_unquoted_equals=has_unquoted_equals,
+                env_assignment=env_assignment,
+            )
+        )
+        buf = []
+        in_token = False
+        had_quotes_or_escapes = False
+        has_unquoted_equals = False
+        saw_equals = False
+        env_assign_name = None
+
     i = 0
     n = len(command)
 
@@ -195,16 +333,15 @@ def parse_safe_single_command(command: str) -> list[str] | None:
         ch = command[i]
         if state == "none":
             if ch in (" ", "\t"):
-                if in_token:
-                    tokens.append("".join(buf))
-                    buf = []
-                    in_token = False
+                _finish_word()
             elif ch == "'":
                 state = "single"
                 in_token = True
+                had_quotes_or_escapes = True
             elif ch == '"':
                 state = "double"
                 in_token = True
+                had_quotes_or_escapes = True
             elif ch == "\\":
                 if i + 1 >= n:
                     return None
@@ -214,9 +351,18 @@ def parse_safe_single_command(command: str) -> list[str] | None:
                 i += 1
                 buf.append(nxt)
                 in_token = True
+                had_quotes_or_escapes = True
             elif ch in _UNQUOTED_UNSAFE_CHARS:
                 return None
             else:
+                if ch == "=":
+                    has_unquoted_equals = True
+                    if not saw_equals:
+                        saw_equals = True
+                        if not had_quotes_or_escapes:
+                            cand = "".join(buf)
+                            if _ENV_NAME_RE.match(cand):
+                                env_assign_name = cand
                 buf.append(ch)
                 in_token = True
         elif state == "single":
@@ -246,9 +392,14 @@ def parse_safe_single_command(command: str) -> list[str] | None:
 
     if state != "none":
         return None
-    if in_token:
-        tokens.append("".join(buf))
-    return tokens if tokens else None
+    _finish_word()
+    if not words:
+        return None
+    extracted = _extract_safe_leading_env(words)
+    if extracted is None:
+        return None
+    _, rest = extracted
+    return [w.text for w in rest]
 
 
 def parse_safe_compound_command(command: str) -> SafeCompoundCommand | None:
@@ -258,6 +409,8 @@ def parse_safe_compound_command(command: str) -> SafeCompoundCommand | None:
     - Simple chains joined by `&&`, `||`, `;`, `|` (up to 16 segments).
     - Bounded redirections per segment: `<`, `0<`, `>`, `1>`, `2>`, `>>`, `1>>`, `2>>`,
       `&>`, `&>>`, and fd duplication `2>&1` / `1>&2`.
+    - Strictly validated benign leading env prefixes per segment (e.g. `TZ=Asia/Seoul`,
+      `LC_ALL=C`, `NO_COLOR=1`).
     - Quoted literal characters (including multiline single/double-quoted args) with
       exact POSIX/zsh escape semantics.
 
@@ -267,7 +420,7 @@ def parse_safe_compound_command(command: str) -> SafeCompoundCommand | None:
       or double-quoted `$` / `` ` ``.
     - Background execution (`&`), here-docs/strings (`<<`, `<<<`), read-write (`<>`),
       clobber (`>|`), non-standard fds, or ambiguous `>&` file targets.
-    - Empty/dangling operators, bare redirections with no command, leading `VAR=val`
+    - Empty/dangling operators, bare redirections with no command, disallowed or bare `VAR=val`
       env assignments, or shell reserved words / CWD-mutating builtins (`cd`, `if`, `eval`, etc.).
     - Redirection targets with unquoted glob chars (`*`, `?`, `[`, `]`), newlines, or `~user`.
     """
@@ -287,27 +440,39 @@ def parse_safe_compound_command(command: str) -> SafeCompoundCommand | None:
     has_unquoted_glob = False
     leading_unquoted_tilde = False
     has_unquoted_equals = False
+    saw_equals = False
+    env_assign_name: str | None = None
     state = "none"  # none | single | double
 
     def _reset_word() -> None:
-        nonlocal buf, in_token, had_quotes_or_escapes, has_unquoted_glob, leading_unquoted_tilde, has_unquoted_equals
+        nonlocal buf, in_token, had_quotes_or_escapes, has_unquoted_glob, leading_unquoted_tilde
+        nonlocal has_unquoted_equals, saw_equals, env_assign_name
         buf = []
         in_token = False
         had_quotes_or_escapes = False
         has_unquoted_glob = False
         leading_unquoted_tilde = False
         has_unquoted_equals = False
+        saw_equals = False
+        env_assign_name = None
 
     def _finish_word() -> bool:
         nonlocal pending_redir
         if not in_token:
             return True
+        text = "".join(buf)
+        env_assignment = (
+            (env_assign_name, text[len(env_assign_name) + 1 :])
+            if env_assign_name is not None
+            else None
+        )
         word = _ParsedWord(
-            text="".join(buf),
+            text=text,
             had_quotes_or_escapes=had_quotes_or_escapes,
             has_unquoted_glob=has_unquoted_glob,
             leading_unquoted_tilde=leading_unquoted_tilde,
             has_unquoted_equals=has_unquoted_equals,
+            env_assignment=env_assignment,
         )
         _reset_word()
 
@@ -338,17 +503,15 @@ def parse_safe_compound_command(command: str) -> SafeCompoundCommand | None:
         nonlocal cur_words, cur_redirects
         if pending_redir is not None or not cur_words:
             return False
-        head = cur_words[0]
-        if not head.text or "\n" in head.text or "\r" in head.text:
+        extracted = _extract_safe_leading_env(cur_words)
+        if extracted is None:
             return False
-        if head.has_unquoted_equals and _ENV_ASSIGN_RE.match(head.text):
-            return False
-        if head.text in _SHELL_CONTROL_AND_STATE_WORDS:
-            return False
+        seg_env, cmd_words = extracted
         segments.append(
             SafeShellSegment(
-                argv=tuple(w.text for w in cur_words),
+                argv=tuple(w.text for w in cmd_words),
                 redirects=tuple(cur_redirects),
+                env=seg_env,
             )
         )
         if len(segments) > _MAX_COMPOUND_SEGMENTS:
@@ -466,6 +629,12 @@ def parse_safe_compound_command(command: str) -> SafeCompoundCommand | None:
                     has_unquoted_glob = True
                 if ch == "=":
                     has_unquoted_equals = True
+                    if not saw_equals:
+                        saw_equals = True
+                        if not had_quotes_or_escapes:
+                            cand = "".join(buf)
+                            if _ENV_NAME_RE.match(cand):
+                                env_assign_name = cand
                 buf.append(ch)
                 in_token = True
         elif state == "single":
@@ -624,6 +793,7 @@ def command_touches_sensitive_path(
         safe_compound = parse_safe_compound_command(command)
         if safe_compound is not None:
             for seg in safe_compound.segments:
+                parsed_tokens.extend(f"{k}={v}" for k, v in seg.env)
                 parsed_tokens.extend(seg.argv)
                 for redir in seg.redirects:
                     if redir.op != ">&":
@@ -631,6 +801,11 @@ def command_touches_sensitive_path(
                         resolved_redir = resolve_redirect_path(redir, cwd=cwd)
                         if resolved_redir is not None:
                             parsed_tokens.append(str(resolved_redir))
+        else:
+            try:
+                parsed_tokens.extend(shlex.split(command))
+            except ValueError:
+                pass
 
     for arg in parsed_tokens:
         candidates = [arg]

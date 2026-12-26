@@ -13,9 +13,10 @@ import pytest
 
 from agy_pulse.config import PolicyConfig, PulseConfig
 from agy_pulse.hook_server import HookServer
-from agy_pulse.policy import PolicyEngine
+from agy_pulse.policy import PolicyEngine, build_approval_request_reason
 from agy_pulse.security import (
     SafeShellRedirect,
+    is_safe_env_assignment,
     parse_safe_compound_command,
     parse_safe_single_command,
     redact_secrets,
@@ -1857,6 +1858,534 @@ def test_hook_server_compound_command_always_allow_roundtrip(tmp_path: Path) -> 
             )
             assert resp3["decision"] == "auto_approve"
             assert len(seen_reqs) == 2
+        finally:
+            store.close()
+
+    asyncio.run(_run())
+
+
+def test_safe_leading_env_assignments_parsing_and_shell_parity(tmp_path: Path) -> None:
+    """Benign leading env prefixes (TZ, LC_*, NO_COLOR, etc.) parse cleanly with real sh/zsh parity; unsafe vars are rejected."""
+    # 1. Validator allowlist / denylist checks
+    for name, val in (
+        ("TZ", "Asia/Seoul"),
+        ("TZ", "UTC"),
+        ("TZ", "Etc/GMT-9"),
+        ("TZ", "America/Argentina/Buenos_Aires"),
+        ("TZ", "KST-9"),
+        ("LANG", "ko_KR.UTF-8"),
+        ("LC_ALL", "C"),
+        ("LC_ALL", "C.UTF-8"),
+        ("LC_TIME", "en_US.UTF-8"),
+        ("TERM", "xterm-256color"),
+        ("TERM", "dumb"),
+        ("NO_COLOR", "1"),
+        ("FORCE_COLOR", "0"),
+        ("CI", "true"),
+        ("COLUMNS", "120"),
+        ("LINES", "40"),
+        ("PYTHONUNBUFFERED", "1"),
+        ("PYTHONUTF8", "1"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+    ):
+        assert is_safe_env_assignment(name, val) is True, f"Expected safe env: {name}={val!r}"
+
+    for name, val in (
+        ("TZ", ""),
+        ("TZ", ":/etc/passwd"),
+        ("TZ", "/etc/passwd"),
+        ("TZ", "Asia/../etc/passwd"),
+        ("TZ", "Asia//Seoul"),
+        ("TZ", "Asia/Seoul/"),
+        ("TZ", "."),
+        ("TZ", "Asia/Seoul\n"),
+        ("TZ", "$(id)"),
+        ("LC_ALL", "/tmp/locale"),
+        ("LC_ALL", "../evil"),
+        ("LANG", ""),
+        ("TERM", "../xterm"),
+        ("TERM", "/etc/passwd"),
+        ("COLUMNS", "0"),
+        ("COLUMNS", "99999"),
+        ("PYTHONUNBUFFERED", "yes"),
+        ("PATH", "/tmp/evil"),
+        ("LD_PRELOAD", "/tmp/evil.so"),
+        ("DYLD_INSERT_LIBRARIES", "/tmp/evil.dylib"),
+        ("PYTHONPATH", "/tmp/evil"),
+        ("PYTHONSTARTUP", "/tmp/evil.py"),
+        ("PAGER", "cat"),
+        ("GIT_PAGER", "cat"),
+        ("GIT_SSH_COMMAND", "ssh"),
+        ("BASH_ENV", "/tmp/evil.sh"),
+        ("HOME", "/tmp/fake"),
+        ("FOO", "bar"),
+    ):
+        assert is_safe_env_assignment(name, val) is False, f"Expected unsafe env: {name}={val!r}"
+
+    # 2. Single-command parser strips strictly benign leading env prefixes and preserves args
+    assert parse_safe_single_command('TZ=Asia/Seoul date -v+10M +"%Y-%m-%dT%H:%M:%S%z"') == [
+        "date",
+        "-v+10M",
+        "+%Y-%m-%dT%H:%M:%S%z",
+    ]
+    assert parse_safe_single_command('TZ="Asia/Seoul" date +"%Y-%m-%d"') == ["date", "+%Y-%m-%d"]
+    assert parse_safe_single_command("TZ=Asia/'Seoul' date") == ["date"]
+    assert parse_safe_single_command('LC_ALL=C TZ=Asia/Seoul NO_COLOR=1 date +"%Z"') == ["date", "+%Z"]
+    # Non-leading VAR=val remains a normal command argument
+    assert parse_safe_single_command("echo TZ=Asia/Seoul") == ["echo", "TZ=Asia/Seoul"]
+    assert parse_safe_single_command("python3 script.py --tz=Asia/Seoul") == ["python3", "script.py", "--tz=Asia/Seoul"]
+
+    # 3. Compound-command parser extracts per-segment env cleanly
+    parsed_cmp = parse_safe_compound_command(
+        'TZ=Asia/Seoul date -v+10M +"%Y-%m-%dT%H:%M:%S%z" && LC_ALL=C ls /tmp'
+    )
+    assert parsed_cmp is not None
+    assert len(parsed_cmp.segments) == 2
+    assert parsed_cmp.segments[0].env == (("TZ", "Asia/Seoul"),)
+    assert parsed_cmp.segments[0].argv == ("date", "-v+10M", "+%Y-%m-%dT%H:%M:%S%z")
+    assert parsed_cmp.segments[1].env == (("LC_ALL", "C"),)
+    assert parsed_cmp.segments[1].argv == ("ls", "/tmp")
+
+    for redir_env_cmd in (
+        "TZ=Asia/Seoul 2>/dev/null date +%Z",
+        "2>/dev/null TZ=Asia/Seoul date +%Z",
+    ):
+        p = parse_safe_compound_command(redir_env_cmd)
+        assert p is not None and len(p.segments) == 1
+        assert p.segments[0].env == (("TZ", "Asia/Seoul"),)
+        assert p.segments[0].argv == ("date", "+%Z")
+        assert p.segments[0].redirects == (SafeShellRedirect(fd=2, op=">", target="/dev/null", expand_tilde=False),)
+
+    p_arg = parse_safe_compound_command("echo > /tmp/out TZ=Asia/Seoul")
+    assert p_arg is not None and p_arg.segments[0].env == ()
+    assert p_arg.segments[0].argv == ("echo", "TZ=Asia/Seoul")
+
+    # 4. Disallowed / obfuscated / bare env assignments MUST be rejected by BOTH parsers
+    too_many_env = " ".join(f"TZ=UTC" for _ in range(9)) + " date"
+    for bad in (
+        "TZ=Asia/Seoul",
+        "TZ=Asia/Seoul > /tmp/out",
+        "TZ=Asia/Seoul && ls",
+        'TZ="" date',
+        "'TZ=Asia/Seoul' date",
+        '"TZ=Asia/Seoul" date',
+        r"TZ\=Asia/Seoul date",
+        r"T\Z=Asia/Seoul date",
+        "TZ+=Asia/Seoul date",
+        "PATH=/tmp/evil date",
+        "PATH+=/tmp/evil date",
+        "TZ=Asia/Seoul PATH=/tmp/evil date",
+        "TZ=Asia/Seoul > /tmp/out PATH=/tmp/evil date",
+        "LD_PRELOAD=/tmp/evil.so date",
+        "DYLD_INSERT_LIBRARIES=/tmp/evil.dylib date",
+        "PYTHONPATH=/tmp/evil python3 script.py",
+        "PAGER='sh -c id' git log",
+        "GIT_SSH_COMMAND='evil' git status",
+        "TZ=:/etc/passwd date",
+        "TZ=/etc/passwd date",
+        "TZ=Asia/../etc/passwd date",
+        "TZ=$HOME date",
+        'TZ="$(id)" date',
+        "TZ=Asia/Seoul eval date",
+        "TZ=Asia/Seoul cd /tmp",
+        "TZ=Asia/Seoul export FOO=1",
+        "TZ=Asia/Seoul '' date",
+        too_many_env,
+    ):
+        assert parse_safe_single_command(bad) is None, f"Single parser must reject: {bad!r}"
+        assert parse_safe_compound_command(bad) is None, f"Compound parser must reject: {bad!r}"
+
+    # 5. Real /bin/sh and /bin/zsh parity check for leading env + argv semantics
+    probe = tmp_path / "probe_env.py"
+    probe.write_text(
+        "import json, os, sys; print(json.dumps({'tz': os.environ.get('TZ'), 'lc': os.environ.get('LC_ALL'), 'argv': sys.argv[1:]}))\n",
+        encoding="utf-8",
+    )
+    for shell_bin in ("/bin/sh", "/bin/zsh"):
+        if not Path(shell_bin).exists():
+            continue
+        for cmd, expected_tz, expected_lc, expected_args in (
+            (f"TZ=Asia/Seoul {sys.executable} {probe} a b", "Asia/Seoul", None, ["a", "b"]),
+            (f'TZ="Asia/Seoul" {sys.executable} {probe} --fmt "%Y-%m-%d"', "Asia/Seoul", None, ["--fmt", "%Y-%m-%d"]),
+            (f"TZ=Asia/'Seoul' {sys.executable} {probe} ok", "Asia/Seoul", None, ["ok"]),
+            (f"LC_ALL=C TZ=UTC {sys.executable} {probe} x", "UTC", "C", ["x"]),
+            (f"2>/dev/null TZ=Asia/Seoul {sys.executable} {probe} y", "Asia/Seoul", None, ["y"]),
+        ):
+            single = parse_safe_single_command(cmd)
+            comp = parse_safe_compound_command(cmd)
+            assert comp is not None and len(comp.segments) == 1
+            parsed_argv = single if single is not None else list(comp.segments[0].argv)
+            res = subprocess.run([shell_bin, "-c", cmd], capture_output=True, text=True, check=True)
+            data = json.loads(res.stdout)
+            assert data["tz"] == expected_tz, f"TZ mismatch on {shell_bin} for {cmd!r}"
+            if expected_lc is not None:
+                assert data["lc"] == expected_lc, f"LC_ALL mismatch on {shell_bin} for {cmd!r}"
+            assert parsed_argv[2:] == data["argv"] == expected_args
+
+
+def test_policy_safe_leading_env_auto_approve_allowlist_and_guards(tmp_path: Path) -> None:
+    """Safe leading env vars (like TZ=Asia/Seoul) work seamlessly with read-only auto-approve and always-allow rules."""
+    home = tmp_path / "pulse"
+    ws = home / "workspace"
+    (ws / "memory").mkdir(parents=True)
+    scripts = ws / "scripts"
+    scripts.mkdir()
+    script = scripts / "calc_due.py"
+    script.write_text("# dummy\n", encoding="utf-8")
+
+    store = PulseStore(home / "pulse.db")
+    try:
+        engine = PolicyEngine(PolicyConfig(mode="hybrid"), home_dir=home, workspace_dir=ws, store=store)
+        strict_engine = PolicyEngine(PolicyConfig(mode="strict"), home_dir=home, workspace_dir=ws, store=store)
+
+        # 1. Exact `TZ=Asia/Seoul date ...` command auto-approves as read-only (hybrid, strict, trusted, untrusted, zsh-wrapped)
+        tz_date_cmd = 'TZ=Asia/Seoul date -v+10M +"%Y-%m-%dT%H:%M:%S%z"'
+        for eng in (engine, strict_engine):
+            for trust in (TrustLevel.TRUSTED, TrustLevel.UNTRUSTED):
+                dec = eng.evaluate(
+                    lane="main",
+                    tool_name="run_command",
+                    tool_args={"CommandLine": tz_date_cmd},
+                    turn=_turn(trust, "android_chat"),
+                    kill_switch=False,
+                )
+                assert dec.action == "auto_approve"
+                assert "read-only" in dec.reason.lower()
+
+        # Wrapped in `/bin/zsh -lc '...'` (Codex-style) also auto-approves
+        assert (
+            engine.evaluate(
+                lane="main",
+                tool_name="run_command",
+                tool_args={"command": ["/bin/zsh", "-lc", tz_date_cmd]},
+                turn=_turn(TrustLevel.TRUSTED, "android_chat"),
+                kill_switch=False,
+            ).action
+            == "auto_approve"
+        )
+
+        # Quoted metacharacter + benign env on read-only command auto-approves
+        assert (
+            engine.evaluate(
+                lane="main",
+                tool_name="run_command",
+                tool_args={"CommandLine": 'LC_ALL=C TZ=Asia/Seoul git log --format="%h | %s" -n 5'},
+                turn=_turn(TrustLevel.UNTRUSTED, "email"),
+                kill_switch=False,
+            ).action
+            == "auto_approve"
+        )
+
+        # Trusted daemon command with benign env auto-approves on trusted hybrid, asks on untrusted or strict
+        tz_sched = 'TZ=Asia/Seoul agy-pulse schedule add --in 10m "check"'
+        assert (
+            engine.evaluate(
+                lane="main",
+                tool_name="run_command",
+                tool_args={"CommandLine": tz_sched},
+                turn=_turn(TrustLevel.TRUSTED),
+                kill_switch=False,
+            ).action
+            == "auto_approve"
+        )
+        assert (
+            engine.evaluate(
+                lane="main",
+                tool_name="run_command",
+                tool_args={"CommandLine": tz_sched},
+                turn=_turn(TrustLevel.UNTRUSTED, "email"),
+                kill_switch=False,
+            ).action
+            == "ask"
+        )
+        assert (
+            strict_engine.evaluate(
+                lane="main",
+                tool_name="run_command",
+                tool_args={"CommandLine": tz_sched},
+                turn=_turn(TrustLevel.TRUSTED),
+                kill_switch=False,
+            ).action
+            == "ask"
+        )
+
+        # Kill switch & triage lane still deny
+        assert (
+            engine.evaluate(
+                lane="main",
+                tool_name="run_command",
+                tool_args={"CommandLine": tz_date_cmd},
+                turn=_turn(TrustLevel.TRUSTED),
+                kill_switch=True,
+            ).action
+            == "deny"
+        )
+        assert (
+            engine.evaluate(
+                lane="triage",
+                tool_name="run_command",
+                tool_args={"CommandLine": tz_date_cmd},
+                turn=_turn(TrustLevel.TRUSTED),
+                kill_switch=False,
+            ).action
+            == "deny"
+        )
+
+        # 2. Non-readonly command with benign env derives a clean shell_prefix rule and matches subsequent runs
+        script_cmd = f"TZ=Asia/Seoul python3 {script} --minutes 10"
+        assert (
+            engine.evaluate(
+                lane="main",
+                tool_name="run_command",
+                tool_args={"CommandLine": script_cmd},
+                turn=_turn(TrustLevel.TRUSTED),
+                kill_switch=False,
+            ).action
+            == "ask"
+        )
+        spec = engine.derive_allowlist_rule(
+            tool_name="run_command",
+            tool_args={"CommandLine": script_cmd},
+            trust=TrustLevel.TRUSTED,
+        )
+        assert spec is not None
+        assert spec.rule_type == "shell_prefix"
+        assert spec.pattern == f"python3 {script}"
+
+        store.add_allowlist_rule(
+            rule_type=spec.rule_type,
+            pattern=spec.pattern,
+            trust_scope=spec.trust_scope,
+            label=spec.label,
+        )
+        for allowed_followup in (
+            f"TZ=Asia/Seoul python3 {script} --minutes 20",
+            f"LC_ALL=C TZ=UTC python3 {script} --minutes 5",
+            f"python3 {script} --minutes 5",
+        ):
+            assert (
+                engine.evaluate(
+                    lane="main",
+                    tool_name="run_command",
+                    tool_args={"CommandLine": allowed_followup},
+                    turn=_turn(TrustLevel.TRUSTED),
+                    kill_switch=False,
+                ).action
+                == "auto_approve"
+            )
+
+        # Disallowed env vars MUST NOT match the saved shell_prefix rule or derive new rules
+        for hijacked in (
+            f"PYTHONPATH=/tmp/evil python3 {script} --minutes 5",
+            f"PATH=/tmp/evil python3 {script} --minutes 5",
+            f"TZ=Asia/Seoul PATH=/tmp/evil python3 {script} --minutes 5",
+            f"LD_PRELOAD=/tmp/evil.so python3 {script} --minutes 5",
+            "PATH=/tmp/evil date",
+            "TZ=:/etc/passwd date",
+            "'TZ=Asia/Seoul' date",
+        ):
+            assert (
+                engine.evaluate(
+                    lane="main",
+                    tool_name="run_command",
+                    tool_args={"CommandLine": hijacked},
+                    turn=_turn(TrustLevel.TRUSTED),
+                    kill_switch=False,
+                ).action
+                == "ask"
+            ), f"Must not auto-approve hijacked env command: {hijacked}"
+            assert (
+                engine.derive_allowlist_rule(
+                    tool_name="run_command",
+                    tool_args={"CommandLine": hijacked},
+                    trust=TrustLevel.TRUSTED,
+                )
+                is None
+            ), f"Must not derive allowlist rule for hijacked env command: {hijacked}"
+
+        # 2b. Compound command with benign env works for read-only auto-approve AND shell_compound allowlist
+        assert (
+            engine.evaluate(
+                lane="main",
+                tool_name="run_command",
+                tool_args={
+                    "CommandLine": 'TZ=Asia/Seoul date -v+10M +"%Y-%m-%dT%H:%M:%S%z" > /tmp/digest/ts.txt && wc -l /tmp/digest/ts.txt'
+                },
+                turn=_turn(TrustLevel.TRUSTED),
+                kill_switch=False,
+            ).action
+            == "auto_approve"
+        )
+        other_script = scripts / "export_due.py"
+        other_script.write_text("# dummy\n", encoding="utf-8")
+        cmp_cmd = f"TZ=Asia/Seoul python3 {other_script} > /tmp/digest/due.txt && LC_ALL=C wc -l /tmp/digest/due.txt"
+        cmp_spec = engine.derive_allowlist_rule(
+            tool_name="run_command",
+            tool_args={"CommandLine": cmp_cmd},
+            trust=TrustLevel.TRUSTED,
+        )
+        assert cmp_spec is not None and cmp_spec.rule_type == "shell_compound"
+        store.add_allowlist_rule(
+            rule_type=cmp_spec.rule_type,
+            pattern=cmp_spec.pattern,
+            trust_scope=cmp_spec.trust_scope,
+            label=cmp_spec.label,
+        )
+        assert (
+            engine.evaluate(
+                lane="main",
+                tool_name="run_command",
+                tool_args={"CommandLine": cmp_cmd},
+                turn=_turn(TrustLevel.TRUSTED),
+                kill_switch=False,
+            ).action
+            == "auto_approve"
+        )
+        assert (
+            engine.evaluate(
+                lane="main",
+                tool_name="run_command",
+                tool_args={
+                    "CommandLine": f"PYTHONPATH=/tmp/evil python3 {other_script} > /tmp/digest/due.txt && wc -l /tmp/digest/due.txt"
+                },
+                turn=_turn(TrustLevel.TRUSTED),
+                kill_switch=False,
+            ).action
+            == "ask"
+        )
+
+        # 3. Dangerous commands with benign TZ= prefix STILL ask and NEVER derive allowlist rules
+        for bad_with_tz in (
+            "TZ=Asia/Seoul rm -rf /tmp/foo",
+            "TZ=Asia/Seoul bash -c 'echo hi'",
+            "TZ=Asia/Seoul python3 -c 'import os'",
+            "TZ=Asia/Seoul find /tmp -delete",
+            "TZ=Asia/Seoul sed -i '' 's/a/b/' /tmp/a.txt",
+            "TZ=Asia/Seoul env date",
+            "TZ=Asia/Seoul eval date",
+        ):
+            assert (
+                engine.evaluate(
+                    lane="main",
+                    tool_name="run_command",
+                    tool_args={"CommandLine": bad_with_tz},
+                    turn=_turn(TrustLevel.TRUSTED),
+                    kill_switch=False,
+                ).action
+                == "ask"
+            )
+            assert (
+                engine.derive_allowlist_rule(
+                    tool_name="run_command",
+                    tool_args={"CommandLine": bad_with_tz},
+                    trust=TrustLevel.TRUSTED,
+                )
+                is None
+            )
+
+        # 4. Sensitive path obfuscation with env prefixes is still denied
+        for sens_env_cmd in (
+            "TZ=Asia/Seoul cat '.e''nv'",
+            "FOO='.e''nv' cat",
+            "TZ='.e''nv' date",
+        ):
+            assert (
+                engine.evaluate(
+                    lane="main",
+                    tool_name="run_command",
+                    tool_args={"CommandLine": sens_env_cmd},
+                    turn=_turn(TrustLevel.TRUSTED),
+                    kill_switch=False,
+                    cwd=ws,
+                ).action
+                == "deny"
+            ), f"Expected deny for sensitive env command: {sens_env_cmd}"
+
+        # 5. Action hint inference works through benign env prefixes
+        hint = build_approval_request_reason(
+            tool_name="run_command",
+            tool_args={"CommandLine": 'TZ=Asia/Seoul git commit -m "chore"'},
+            turn=None,
+        )
+        assert hint == "Git 커밋"
+    finally:
+        store.close()
+
+
+def test_hook_server_safe_env_prefix_roundtrip(tmp_path: Path) -> None:
+    """HookServer auto-approves `TZ=Asia/Seoul date ...` immediately and allows 'always allow' for safe prefixed commands."""
+
+    async def _run() -> None:
+        home = tmp_path / "pulse"
+        ws = home / "workspace"
+        (ws / "memory").mkdir(parents=True)
+        store = PulseStore(home / "pulse.db")
+        policy = PolicyEngine(PolicyConfig(mode="hybrid"), home_dir=home, workspace_dir=ws, store=store)
+
+        seen_reqs: list[ApprovalRequest] = []
+
+        async def _on_req(req: ApprovalRequest) -> None:
+            seen_reqs.append(req)
+            hook_server.resolve_approval(
+                req.id,
+                approved=True,
+                always=req.can_always_allow,
+                actor="android:samsung SM-S938N",
+            )
+
+        hook_server = HookServer(
+            socket_path=home / "run" / "hook.sock",
+            policy=policy,
+            store=store,
+            get_active_turn=lambda lane: _turn(TrustLevel.TRUSTED, "android_chat"),
+            is_kill_switch=lambda: False,
+            on_approval_request=_on_req,
+        )
+
+        try:
+            # 1. `TZ=Asia/Seoul date ...` auto-approves with zero prompts
+            resp_date = await hook_server.evaluate_and_approve(
+                "main",
+                "run_command",
+                {
+                    "CommandLine": 'TZ=Asia/Seoul date -v+10M +"%Y-%m-%dT%H:%M:%S%z"',
+                    "toolSummary": "What Now 태스크 마감시각(현재+10분) 계산",
+                },
+            )
+            assert resp_date["decision"] == "auto_approve"
+            assert len(seen_reqs) == 0
+
+            # 2. Safe custom script with `TZ=Asia/Seoul` prompts once with can_always_allow=True, then auto-approves
+            resp1 = await hook_server.evaluate_and_approve(
+                "main",
+                "run_command",
+                {"CommandLine": "TZ=Asia/Seoul python3 /opt/scripts/calc_due.py +10m"},
+            )
+            assert resp1["decision"] == "auto_approve"
+            assert len(seen_reqs) == 1
+            assert seen_reqs[0].can_always_allow is True
+            assert seen_reqs[0].allow_rule_type == "shell_prefix"
+            assert seen_reqs[0].allow_rule_pattern == "python3 /opt/scripts/calc_due.py"
+            assert seen_reqs[0].saved_rule_id != ""
+
+            resp2 = await hook_server.evaluate_and_approve(
+                "main",
+                "run_command",
+                {"CommandLine": "TZ=Asia/Seoul python3 /opt/scripts/calc_due.py +20m"},
+            )
+            assert resp2["decision"] == "auto_approve"
+            assert len(seen_reqs) == 1
+
+            # 3. Dangerous env prefix on the same script still prompts and refuses always-allow
+            resp3 = await hook_server.evaluate_and_approve(
+                "main",
+                "run_command",
+                {"CommandLine": "PATH=/tmp/evil python3 /opt/scripts/calc_due.py +20m"},
+            )
+            assert resp3["decision"] == "auto_approve"
+            assert len(seen_reqs) == 2
+            assert seen_reqs[1].can_always_allow is False
+            assert seen_reqs[1].saved_rule_id == ""
         finally:
             store.close()
 

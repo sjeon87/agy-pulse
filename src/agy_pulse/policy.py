@@ -1432,58 +1432,22 @@ class PolicyEngine:
                     return PolicyDecision("auto_approve", "Allowlisted trusted daemon command", summary)
 
             # Quote-aware safe single-command check for configured & dynamically allowlisted commands
-            # (Android notification keys legitimately contain `|`, e.g. --key "0|com.pkg|1|null|100",
-            # and `android call ... --params '{...}'` passes JSON safely inside quotes).
+            # (also handles benign leading env prefixes like `TZ=Asia/Seoul date ...`,
+            # Android notification keys containing `|`, and quoted JSON `--params '{...}'`).
             safe_argv = parse_safe_single_command(cmd)
             if safe_argv is not None:
-                android_action = _extract_android_action(safe_argv)
-                if android_action:
-                    out_path = _extract_cli_out_path(safe_argv)
-                    if out_path is not None:
-                        if not out_path.strip() or "\n" in out_path or "\r" in out_path:
-                            return PolicyDecision("ask", "안드로이드 --out 경로가 유효하지 않음", summary)
-                        blocked, reason = is_sensitive_path(
-                            out_path,
-                            home_dir=self.home_dir,
-                            cwd=effective_cwd,
-                            extra_deny_patterns=self.cfg.deny_path_patterns,
-                        )
-                        if blocked:
-                            return PolicyDecision("deny", reason, summary)
-                        if not is_within_dir(out_path, self.workspace_dir, cwd=effective_cwd):
-                            return PolicyDecision(
-                                "ask",
-                                f"워크스페이스 외부 안드로이드 출력 경로 ({out_path})",
-                                summary,
-                            )
-                    if mode in ("hybrid", "autonomous") and self._allow_android_trusted:
-                        if android_action in self._allow_android_untrusted:
-                            return PolicyDecision(
-                                "auto_approve",
-                                f"Allowlisted Android action ({android_action})",
-                                summary,
-                            )
-                        if trust == TrustLevel.TRUSTED and android_action in self._allow_android_trusted:
-                            return PolicyDecision(
-                                "auto_approve",
-                                f"Allowlisted trusted Android action ({android_action})",
-                                summary,
-                            )
-                    matched_and = self._match_dynamic_android_action(android_action, trust=trust)
-                    if matched_and is not None:
-                        return PolicyDecision(
-                            "auto_approve",
-                            f"Saved allowlist rule [{matched_and.id}]: {matched_and.label}",
-                            summary,
-                        )
-                else:
-                    matched_sh = self._match_dynamic_shell_prefix(safe_argv, trust=trust, cwd=effective_cwd)
-                    if matched_sh is not None:
-                        return PolicyDecision(
-                            "auto_approve",
-                            f"Saved allowlist rule [{matched_sh.id}]: {matched_sh.label}",
-                            summary,
-                        )
+                seg_action, seg_reason, _ = self._evaluate_safe_segment(
+                    safe_argv,
+                    trust=trust,
+                    mode=mode,
+                    cwd=effective_cwd,
+                )
+                if seg_action == "deny":
+                    return PolicyDecision("deny", seg_reason, summary)
+                if seg_action == "auto_approve":
+                    return PolicyDecision("auto_approve", seg_reason, summary)
+                if seg_action == "ask" and seg_reason:
+                    return PolicyDecision("ask", seg_reason, summary)
             else:
                 compound = parse_safe_compound_command(cmd)
                 if compound is not None:
