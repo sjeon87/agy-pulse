@@ -33,12 +33,17 @@ class CodexPipeWorker(BasePipeWorker):
         self._rpc_id += 1
         return self._rpc_id
 
+    def provider_config_args(self) -> list[str]:
+        """Extra `-c key=value` overrides for alternative model providers (e.g. OpenRouter)."""
+        return []
+
     def build_argv(self, *, resume_conversation_id: str | None = None) -> list[str]:
         binary = self._resolve_binary()
         argv = [binary, "app-server"]
         effort = "low" if self.lane == "triage" else self.pipe_cfg.codex_effort
         if effort:
             argv += ["-c", f'model_reasoning_effort="{effort}"']
+        argv += self.provider_config_args()
         argv += list(self.pipe_cfg.extra_args)
         return argv
 

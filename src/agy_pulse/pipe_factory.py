@@ -1,4 +1,4 @@
-"""Backend factory creating agy, claude, or codex persistent pipe workers."""
+"""Backend factory creating agy, claude, codex, or openrouter persistent pipe workers."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from agy_pulse.agy_pipe import AgyPipeWorker, ApprovalHandler, BasePipeWorker
 from agy_pulse.claude_pipe import ClaudePipeWorker
 from agy_pulse.codex_pipe import CodexPipeWorker
 from agy_pulse.config import PulseConfig
+from agy_pulse.openrouter_pipe import OpenRouterPipeWorker
 
 
 def create_pipe_worker(
@@ -22,7 +23,7 @@ def create_pipe_worker(
     on_conversation_id: Callable[[str], None] | None = None,
     approval_handler: ApprovalHandler | None = None,
 ) -> BasePipeWorker:
-    """Instantiate the configured backend worker (`agy`, `claude`, or `codex`) for a lane."""
+    """Instantiate the configured backend worker (`agy`, `claude`, `codex`, or `openrouter`) for a lane."""
     backend = (backend_override or cfg.agy.resolved_backend(lane)).strip().lower()
     model = (
         model_override
@@ -52,4 +53,6 @@ def create_pipe_worker(
         return ClaudePipeWorker(**common)
     if backend == "codex":
         return CodexPipeWorker(**common)
-    raise ValueError(f"Unsupported backend {backend!r}; expected 'agy', 'claude', or 'codex'")
+    if backend == "openrouter":
+        return OpenRouterPipeWorker(**common)
+    raise ValueError(f"Unsupported backend {backend!r}; expected 'agy', 'claude', 'codex', or 'openrouter'")

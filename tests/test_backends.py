@@ -211,6 +211,76 @@ binary = "agy"
         cfg.agy.resolved_backend("main")
 
 
+def test_config_openrouter_backend_resolution(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "config.toml"
+    cfg_file.write_text(
+        """
+[agy]
+backend = "openrouter"
+binary = "agy"
+main_model = "deepseek/deepseek-v4.1-flash-1214"
+triage_model = "gemini-4-hydrogen-low"
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(config_path=cfg_file, home_dir=tmp_path)
+    assert cfg.agy.resolved_backend("main") == "openrouter"
+    # OpenRouter runs on the Codex app-server harness, so a stock agy binary falls back to codex.
+    assert cfg.agy.resolved_binary("main") == "codex"
+    assert cfg.agy.resolved_model("main") == "deepseek/deepseek-v4.1-flash-1214"
+    # Stock agy triage model falls back to the OpenRouter default.
+    assert cfg.agy.resolved_model("triage") == "deepseek/deepseek-v4.1-flash-1214"
+    assert cfg.conv_kv_key("openrouter", "main") == "openrouter:main:conversation_id"
+
+    # An explicit non-stock binary still wins.
+    cfg.agy.main_binary = "/opt/custom/codex"
+    assert cfg.agy.resolved_binary("main") == "/opt/custom/codex"
+
+
+def test_openrouter_pipe_worker_provider_wiring(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agy_pulse import env as env_mod
+    from agy_pulse.openrouter_pipe import OpenRouterPipeWorker
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-key")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "tg-secret")
+    monkeypatch.setattr(
+        env_mod,
+        "LOADED_DOTENV_KEYS",
+        env_mod.LOADED_DOTENV_KEYS | {"OPENROUTER_API_KEY", "TELEGRAM_BOT_TOKEN"},
+    )
+
+    cfg = PulseConfig(home_dir=tmp_path / "pulse")
+    cfg.agy.backend = "openrouter"
+    cfg.agy.main_model = "deepseek/deepseek-v4.1-flash-1214"
+
+    worker = create_pipe_worker(cfg, lane="main", workspace_dir=tmp_path, socket_path=tmp_path / "hook.sock")
+    assert isinstance(worker, OpenRouterPipeWorker)
+    assert worker.backend == "openrouter"
+    assert worker.model == "deepseek/deepseek-v4.1-flash-1214"
+
+    argv = worker.build_argv()
+    assert Path(argv[0]).name == "codex"
+    assert argv[1] == "app-server"
+    assert 'model_provider="openrouter"' in argv
+    assert 'model_providers.openrouter.name="OpenRouter"' in argv
+    assert 'model_providers.openrouter.base_url="https://openrouter.ai/api/v1"' in argv
+    assert 'model_providers.openrouter.env_key="OPENROUTER_API_KEY"' in argv
+    assert worker.provider_config_args() and "model_provider=\"openrouter\"" in worker.provider_config_args()
+
+    # dotenv secrets are scrubbed from the subprocess env, except the OpenRouter key it needs.
+    env = worker.build_env()
+    assert env["OPENROUTER_API_KEY"] == "sk-or-test-key"
+    assert "TELEGRAM_BOT_TOKEN" not in env
+    assert env["AGY_PULSE_BACKEND"] == "openrouter"
+
+    # Base codex backend must not gain OpenRouter provider overrides.
+    cfg.agy.backend = "codex"
+    codex_worker = create_pipe_worker(cfg, lane="main", workspace_dir=tmp_path, socket_path=tmp_path / "hook.sock")
+    assert isinstance(codex_worker, CodexPipeWorker)
+    assert codex_worker.provider_config_args() == []
+    assert all("model_provider" not in a for a in codex_worker.build_argv())
+
+
 def test_cross_backend_policy_engine(tmp_path: Path) -> None:
     home = tmp_path / "home"
     ws = home / "workspace"
@@ -458,6 +528,11 @@ def test_daemon_backend_telegram_command(tmp_path: Path) -> None:
             r_cx = await daemon.handle_telegram_command("c1", "/backend", "codex")
             assert r_cx and "`codex`" in r_cx
             assert daemon.main_pipe.backend == "codex"
+
+            r_or = await daemon.handle_telegram_command("c1", "/backend", "openrouter")
+            assert r_or and "`openrouter`" in r_or
+            assert daemon.main_pipe.backend == "openrouter"
+            assert daemon.main_pipe.model == "deepseek/deepseek-v4.1-flash-1214"
 
             r_bad = await daemon.handle_telegram_command("c1", "/backend", "invalid")
             assert r_bad and "지원하지 않는" in r_bad

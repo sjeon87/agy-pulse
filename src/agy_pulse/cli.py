@@ -519,7 +519,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask = sub.add_parser("ask", help="Send a single test turn through the configured agent pipe & hook gate")
     p_ask.add_argument("prompt", help="Prompt text")
     p_ask.add_argument("--lane", choices=["main", "triage"], default="main")
-    p_ask.add_argument("--backend", choices=list(SUPPORTED_BACKENDS), default=None, help="Override backend (agy|claude|codex)")
+    p_ask.add_argument("--backend", choices=list(SUPPORTED_BACKENDS), default=None, help="Override backend (agy|claude|codex|openrouter)")
     p_ask.add_argument("--model", default=None, help="Override model slug")
     p_ask.add_argument("--new", action="store_true", help="Start a fresh conversation instead of resuming")
 

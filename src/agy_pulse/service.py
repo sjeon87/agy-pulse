@@ -43,9 +43,11 @@ def build_plist(cfg: PulseConfig) -> dict[str, object]:
             continue
         found = shutil.which(name)
         if found:
-            parent = str(Path(found).resolve().parent)
-            if parent not in path_parts:
-                path_parts.insert(1, parent)
+            # PATH must contain the directory holding the command name itself (unresolved),
+            # plus the resolved target directory for wrappers that expect their real path.
+            for parent in (str(Path(found).parent), str(Path(found).resolve().parent)):
+                if parent not in path_parts:
+                    path_parts.insert(1, parent)
     env_path = ":".join(path_parts)
     cfg.logs_dir.mkdir(parents=True, exist_ok=True)
     return {

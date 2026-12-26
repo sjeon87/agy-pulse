@@ -18,17 +18,20 @@ def default_home_dir() -> Path:
     return (Path.home() / ".agy-pulse").resolve()
 
 
-SUPPORTED_BACKENDS: tuple[str, ...] = ("agy", "claude", "codex")
+SUPPORTED_BACKENDS: tuple[str, ...] = ("agy", "claude", "codex", "openrouter")
 _STOCK_BINARIES: frozenset[str] = frozenset(SUPPORTED_BACKENDS)
 DEFAULT_AGY_MAIN_MODEL = "gemini-4-hydrogen-medium"
 DEFAULT_AGY_TRIAGE_MODEL = "gemini-4-hydrogen-low"
 DEFAULT_CLAUDE_MAIN_MODEL = "sonnet"
 DEFAULT_CLAUDE_TRIAGE_MODEL = "haiku"
+DEFAULT_OPENROUTER_MODEL = "deepseek/deepseek-v4.1-flash-1214"
+DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+DEFAULT_OPENROUTER_API_KEY_ENV = "OPENROUTER_API_KEY"
 
 
 @dataclass
 class AgyPipeConfig:
-    backend: str = "agy"  # agy | claude | codex
+    backend: str = "agy"  # agy | claude | codex | openrouter
     main_backend: str = ""  # optional per-lane override
     triage_backend: str = ""  # optional per-lane override
     binary: str = "agy"
@@ -42,6 +45,8 @@ class AgyPipeConfig:
     use_shared_server: bool = False  # True -> pass --server; False -> pass --no-server for isolated stability (agy only)
     claude_effort: str = ""  # optional: low | medium | high | xhigh | max
     codex_effort: str = ""  # optional: low | medium | high
+    openrouter_base_url: str = DEFAULT_OPENROUTER_BASE_URL
+    openrouter_api_key_env: str = DEFAULT_OPENROUTER_API_KEY_ENV
     turn_timeout_seconds: float = 600.0
     triage_timeout_seconds: float = 60.0
     rollover_input_tokens: int = 120_000
@@ -65,7 +70,13 @@ class AgyPipeConfig:
         base_bin = (self.binary or "").strip()
         if base_bin and (base_bin not in _STOCK_BINARIES or base_bin == backend):
             return base_bin
+        if backend == "openrouter":
+            # OpenRouter has no CLI of its own: it runs on the Codex app-server harness.
+            return "codex"
         return backend
+
+    def openrouter_api_key(self) -> str:
+        return os.environ.get(self.openrouter_api_key_env, "").strip()
 
     def resolved_model(self, lane: str = "main", backend_override: str | None = None) -> str:
         backend = (backend_override or self.resolved_backend(lane)).strip().lower()
@@ -80,6 +91,15 @@ class AgyPipeConfig:
         if backend == "codex":
             if not raw or raw in (DEFAULT_AGY_MAIN_MODEL, DEFAULT_AGY_TRIAGE_MODEL):
                 return ""
+            return raw
+        if backend == "openrouter":
+            if not raw or raw in (
+                DEFAULT_AGY_MAIN_MODEL,
+                DEFAULT_AGY_TRIAGE_MODEL,
+                DEFAULT_CLAUDE_MAIN_MODEL,
+                DEFAULT_CLAUDE_TRIAGE_MODEL,
+            ):
+                return DEFAULT_OPENROUTER_MODEL
             return raw
         return raw
 
@@ -406,18 +426,20 @@ EXAMPLE_CONFIG_TOML = """# agy-pulse 설정 파일 (~/.agy-pulse/config.toml)
 # workspace_dir = "~/.agy-pulse/workspace"
 
 [agy]
-backend = "agy"                 # agy | claude | codex (또는 [agent] 섹션도 동일 지원)
+backend = "agy"                 # agy | claude | codex | openrouter (또는 [agent] 섹션도 동일 지원)
 # main_backend = "claude"       # 메인 파이프만 별도 백엔드 지정 가능 (혼합 운영)
 # triage_backend = "agy"        # 트리아지 파이프만 별도 백엔드 지정 가능
 binary = "agy"                  # 커스텀 바이너리 경로가 필요할 때만 수정
-main_model = "gemini-4-hydrogen-medium"   # claude 예: "sonnet" / codex 예: "" (계정 기본) 또는 "gpt-5.4"
-triage_model = "gemini-4-hydrogen-low"    # claude 예: "haiku"  / codex 예: ""
+main_model = "gemini-4-hydrogen-medium"   # claude 예: "sonnet" / codex 예: "" (계정 기본) 또는 "gpt-5.4" / openrouter 예: "deepseek/deepseek-v4.1-flash-1214"
+triage_model = "gemini-4-hydrogen-low"    # claude 예: "haiku"  / codex 예: "" / openrouter 예: "deepseek/deepseek-v4.1-flash-1214"
 triage_enabled = true
 mode = "auto"                   # auto | accept-edits | plan
 sandbox = false                 # true 시 네트워크 CLI(himalaya/calendar 등)가 차단될 수 있음
 use_shared_server = false       # true 시 `agy server start` 공유 서버에 붙음 (agy 전용)
 # claude_effort = ""            # claude 전용: low | medium | high | xhigh | max
 # codex_effort = ""             # codex 전용: low | medium | high
+# openrouter_base_url = "https://openrouter.ai/api/v1"   # openrouter 전용 (Codex app-server 하네스 사용)
+# openrouter_api_key_env = "OPENROUTER_API_KEY"          # openrouter 전용: 키는 ~/.agy-pulse/.env에 저장
 turn_timeout_seconds = 600.0
 triage_timeout_seconds = 60.0
 rollover_input_tokens = 120000  # 이 토큰을 넘으면 memory 정리 후 새 세션으로 롤오버
@@ -526,4 +548,5 @@ TELEGRAM_BOT_TOKEN=
 # PULSE_CALDAV_PASSWORD=
 # PULSE_WEBHOOK_SECRET=
 # PULSE_ANDROID_TOKEN=
+# OPENROUTER_API_KEY=
 """

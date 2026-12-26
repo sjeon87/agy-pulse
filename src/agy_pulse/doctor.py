@@ -35,12 +35,17 @@ def _mode_ok(path: Path, expected: int) -> bool:
 def _check_backend(cfg: PulseConfig, backend: str, lane: str) -> CheckResult:
     raw_bin = cfg.agy.resolved_binary(lane, backend_override=backend)
     resolved = shutil.which(raw_bin)
-    name = f"{backend}-cli"
+    name = f"{backend}-cli" if backend != "openrouter" else "openrouter"
     if not resolved:
         return CheckResult(name, False, f"Binary {raw_bin!r} not found in PATH")
 
     ver = subprocess.run([resolved, "--version"], text=True, capture_output=True, check=False)
     ver_str = (ver.stdout or ver.stderr).strip().splitlines()[0] if (ver.stdout or ver.stderr).strip() else "?"
+
+    if backend == "openrouter":
+        has_key = bool(cfg.agy.openrouter_api_key())
+        status = "OK" if has_key else f"MISSING ({cfg.agy.openrouter_api_key_env})"
+        return CheckResult(name, has_key, f"{resolved} {ver_str} | provider=openrouter key={status}")
 
     if backend == "agy":
         auth = subprocess.run([resolved, "login", "--status"], text=True, capture_output=True, check=False)
@@ -117,10 +122,11 @@ def run_doctor(cfg: PulseConfig, *, live: bool = False) -> list[CheckResult]:
         cl_ok = (ws / "CLAUDE.md").is_file() and cfg.claude_settings_path("main").is_file()
         ws_ok = ws_ok and cl_ok
         hook_parts.append(f"claude={'ok' if cl_ok else 'missing'}")
-    if "codex" in active_backends:
+    if "codex" in active_backends or "openrouter" in active_backends:
         cx_ok = (ws / "AGENTS.md").is_file() and (ws / ".codex" / "hooks.json").is_file()
         ws_ok = ws_ok and cx_ok
-        hook_parts.append(f"codex={'ok' if cx_ok else 'missing'}")
+        label = "codex/openrouter" if active_backends & {"codex", "openrouter"} == {"codex", "openrouter"} else ("openrouter" if "openrouter" in active_backends else "codex")
+        hook_parts.append(f"{label}={'ok' if cx_ok else 'missing'}")
     results.append(
         CheckResult(
             "workspace",

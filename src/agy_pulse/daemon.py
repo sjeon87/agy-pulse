@@ -453,7 +453,7 @@ class PulseDaemon:
         if cmd == "/backend":
             if not arg:
                 t_be = self.triage_pipe.backend if self.triage_pipe else "disabled"
-                return f"현재 백엔드\n• main: `{self.main_pipe.backend}` (model={self.main_pipe.model or 'default'})\n• triage: `{t_be}`\n전환: `/backend agy|claude|codex`"
+                return f"현재 백엔드\n• main: `{self.main_pipe.backend}` (model={self.main_pipe.model or 'default'})\n• triage: `{t_be}`\n전환: `/backend {'|'.join(SUPPORTED_BACKENDS)}`"
             target = arg.strip().lower()
             if target not in SUPPORTED_BACKENDS:
                 return f"지원하지 않는 백엔드입니다: `{arg}` (가능: {', '.join(SUPPORTED_BACKENDS)})"
